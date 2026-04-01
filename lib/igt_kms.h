@@ -475,15 +475,6 @@ struct igt_crtc {
 	/* ID of a hardware pipe */
 	enum pipe pipe;
 
-        /*
-         * Indicates whether this pipe struct is valid and can be used. This can
-         * be false when the pipe is allocated as part of an array indexed by
-         * enum pipe, but the respective pipe is not reported by DRM, meaning
-         * that the pipe could not exist in the underlying hardware, could have
-         * been fused off, etc.
-         */
-        bool valid;
-
 	int n_planes;
 	int num_primary_planes;
 	igt_plane_t *planes;
@@ -519,6 +510,11 @@ typedef struct {
 	uint32_t props[IGT_NUM_CONNECTOR_PROPS];
 	uint64_t values[IGT_NUM_CONNECTOR_PROPS];
 } igt_output_t;
+
+typedef struct {
+	igt_output_t *output;
+	igt_crtc_t *crtc;
+} igt_output_crtc_t;
 
 struct igt_display {
 	int drm_fd;
@@ -575,14 +571,9 @@ int igt_display_n_crtcs(igt_display_t *display);
 
 const char *igt_crtc_name(igt_crtc_t *crtc);
 
-static inline igt_crtc_t *igt_crtc_for_pipe(igt_display_t *display, enum pipe pipe)
-{
-	if (pipe == PIPE_NONE)
-		return NULL;
-
-	return &display->crtcs[pipe];
-}
 igt_crtc_t *igt_crtc_for_crtc_id(igt_display_t *display, uint32_t crtc_id);
+igt_crtc_t *igt_crtc_for_crtc_index(igt_display_t *display, int crtc_index);
+igt_crtc_t *igt_crtc_for_pipe(igt_display_t *display, enum pipe pipe);
 igt_crtc_t *igt_first_crtc(igt_display_t *display);
 igt_crtc_t *igt_first_crtc_with_single_output(igt_display_t *display, igt_output_t **ret_output);
 igt_crtc_t *igt_next_crtc(igt_display_t *display, igt_crtc_t *crtc);
@@ -594,6 +585,8 @@ unsigned int igt_crtc_get_vblank(igt_crtc_t *crtc, unsigned int flags);
 typedef struct _igt_pipe_crc igt_pipe_crc_t;
 igt_pipe_crc_t *igt_crtc_crc_new(igt_crtc_t *crtc, const char *source);
 igt_pipe_crc_t *igt_crtc_crc_new_nonblock(igt_crtc_t *crtc, const char *source);
+
+int igt_crtc_debugfs_dir(igt_crtc_t *crtc);
 
 igt_crtc_t *igt_output_get_driving_crtc(igt_output_t *output);
 const char *igt_output_name(igt_output_t *output);
@@ -684,7 +677,7 @@ static inline bool igt_output_is_connected(igt_output_t *output)
 static inline bool igt_crtc_connector_valid(igt_crtc_t *crtc, igt_output_t *output)
 {
 	return igt_output_is_connected(output) &&
-		output->config.valid_crtc_index_mask & (1 << crtc->pipe);
+		output->config.valid_crtc_index_mask & (1 << crtc->crtc_index);
 }
 
 #define for_each_if(condition) if (!(condition)) {} else
@@ -723,18 +716,6 @@ static inline bool igt_crtc_connector_valid(igt_crtc_t *crtc, igt_output_t *outp
 		for_each_if ((!(igt_output_is_connected((output)))))
 
 /**
- * for_each_pipe_static:
- * @pipe: The pipe to iterate.
- *
- * This for loop iterates over all pipes supported by IGT libraries.
- *
- * This should be used to enumerate per-pipe subtests since it has no runtime
- * depencies.
- */
-#define for_each_pipe_static(pipe) \
-	for (pipe = 0; pipe < IGT_MAX_PIPES; pipe++)
-
-/**
  * for_each_crtc:
  * @display: a pointer to an #igt_display_t structure
  * @crtc: The CRTC
@@ -748,8 +729,7 @@ static inline bool igt_crtc_connector_valid(igt_crtc_t *crtc, igt_output_t *outp
 #define for_each_crtc(display, crtc) \
 	for ((crtc) = &(display)->crtcs[0]; \
 	     (crtc) < &(display)->crtcs[(display)->n_crtcs]; \
-	     (crtc)++) \
-		for_each_if ((crtc)->valid)
+	     (crtc)++)
 
 /**
  * for_each_crtc_with_valid_output:
@@ -770,27 +750,27 @@ static inline bool igt_crtc_connector_valid(igt_crtc_t *crtc, igt_output_t *outp
 		     (output) < &(display)->outputs[(display)->n_outputs]; \
 	     (output) = (output) + 1 < &(display)->outputs[(display)->n_outputs] ? \
 		     (output) + 1 : ((crtc)++, &(display)->outputs[0])) \
-		for_each_if ((crtc)->valid && igt_crtc_connector_valid((crtc), (output)))
+		for_each_if (igt_crtc_connector_valid((crtc), (output)))
 
-igt_output_t **__igt_pipe_populate_outputs(igt_display_t *display,
-					   igt_output_t **chosen_outputs);
+igt_output_crtc_t *__igt_output_crtc_populate(igt_display_t *display,
+					      igt_output_crtc_t *chosen_outputs);
 
 /**
  * for_each_crtc_with_single_output:
  * @display: a pointer to an #igt_display_t structure
- * @crtc: The CRTC for which this @crtc / @output combination is valid.
- * @output: The output for which this @crtc / @output combination is valid.
+ * @_crtc: The CRTC for which this @_crtc / @_output combination is valid.
+ * @_output: The output for which this @_crtc / @_output combination is valid.
  *
  * This loop is called over all CRTCs, and will try to find a compatible output
  * for each CRTC. Unlike for_each_pipe_with_valid_output(), this function will
  * be called at most once for each pipe.
  */
-#define for_each_crtc_with_single_output(display, crtc, output) \
-	for (igt_output_t *__outputs[igt_display_n_crtcs(display)], \
-	     **__output = __igt_pipe_populate_outputs((display), __outputs); \
+#define for_each_crtc_with_single_output(display, _crtc, _output) \
+	for (igt_output_crtc_t __outputs[igt_display_n_crtcs(display)], \
+	     *__output = __igt_output_crtc_populate((display), __outputs); \
 		 __output < &__outputs[igt_display_n_crtcs(display)]; __output++) \
-		for_each_if (*__output && \
-			     ((crtc) = igt_crtc_for_pipe((display), (__output - __outputs)), (output) = *__output, 1))
+		for_each_if (__output->output && __output->crtc && \
+			     ((_output) = __output->output, (_crtc) = __output->crtc, 1))
 
 /**
  * for_each_valid_output_on_crtc:
@@ -1238,6 +1218,7 @@ bool igt_override_all_active_output_modes_to_fit_bw(igt_display_t *display);
 bool igt_fit_modes_in_bw(igt_display_t *display);
 bool igt_has_lobf_debugfs(int drmfd, igt_output_t *output);
 bool igt_get_i915_edp_lobf_status(int drmfd, char *connector_name);
+bool igt_is_aux_less_alpm_enabled(int drmfd, char *connector_name);
 unsigned int igt_get_output_max_bpc(igt_output_t *output);
 unsigned int igt_get_crtc_current_bpc(igt_crtc_t *crtc);
 void igt_assert_output_bpc_equal(igt_crtc_t *crtc, igt_output_t *output,

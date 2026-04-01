@@ -106,6 +106,7 @@ cc_defaults {
         "include/drm-uapi-experimental",
         "include/linux-uapi",
         "lib",
+        "lib/vendor",
         "tests",
     ],
 }
@@ -217,7 +218,7 @@ cc_library_static {
         "lib/igt_profiling.c",
         "lib/igt_dummyload.c",
         "lib/igt_store.c",
-        "lib/uwildmat/uwildmat.c",
+        "lib/vendor/uwildmat/uwildmat.c",
         "lib/igt_kmod.c",
         "lib/igt_ktap.c",
         "lib/igt_psr.c",
@@ -252,6 +253,7 @@ cc_library_static {
     },
     export_include_dirs: [
         "lib",
+        "lib/vendor",
     ],
 }
 

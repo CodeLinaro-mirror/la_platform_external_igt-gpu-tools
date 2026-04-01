@@ -162,16 +162,17 @@ const struct edid *igt_kms_get_full_edid(void)
 	static struct edid edid;
 	drmModeModeInfo mode = {};
 
-	mode.clock = 148500;
+	/* 2288x1287 @ 60Hz with proper timing values */
+	mode.clock = 194250;
 	mode.hdisplay = 2288;
-	mode.hsync_start = 2008;
-	mode.hsync_end = 2052;
-	mode.htotal = 2200;
+	mode.hsync_start = 2336;
+	mode.hsync_end = 2368;
+	mode.htotal = 2448;
 	mode.vdisplay = 1287;
-	mode.vsync_start = 1084;
-	mode.vsync_end = 1089;
-	mode.vtotal = 1125;
-	mode.vrefresh = 144;
+	mode.vsync_start = 1290;
+	mode.vsync_end = 1295;
+	mode.vtotal = 1324;
+	mode.vrefresh = 60;
 	edid_init_with_mode(&edid, &mode);
 
 	std_timing_set(&edid.standard_timings[0], 256, 60, STD_TIMING_16_10);
@@ -1309,7 +1310,7 @@ int __intel_get_pipe_from_crtc_index(int fd, int crtc_index)
 	int debugfs_fd, pipe, res = 0;
 	char pipe_char;
 
-	debugfs_fd = igt_debugfs_crtc_dir(fd, crtc_index, O_RDONLY);
+	debugfs_fd = igt_debugfs_crtc_dir(fd, crtc_index);
 
 	if (debugfs_fd >= 0) {
 		res = igt_debugfs_simple_read(debugfs_fd, "i915_pipe", buf, sizeof(buf));
@@ -3106,6 +3107,13 @@ static void igt_crtc_init(igt_display_t *display, drmModeRes *resources, igt_crt
 		igt_assert_lte(0, crtc->planes[j].index);
 }
 
+static int crtc_pipe_compare(const void *_a, const void *_b)
+{
+	const igt_crtc_t *a = _a, *b = _b;
+
+	return a->pipe - b->pipe;
+}
+
 /**
  * igt_display_require:
  * @display: a pointer to an #igt_display_t structure
@@ -3163,23 +3171,24 @@ void igt_display_require(igt_display_t *display, int drm_fd)
 		     "count_crtcs exceeds IGT_MAX_PIPES, resources->count_crtcs=%d, IGT_MAX_PIPES=%d\n",
 		     resources->count_crtcs, IGT_MAX_PIPES);
 
-	display->n_crtcs = IGT_MAX_PIPES;
-	display->crtcs = calloc(igt_display_n_crtcs(display),
-				sizeof(igt_crtc_t));
+	display->n_crtcs = resources->count_crtcs;
+	display->crtcs = calloc(igt_display_n_crtcs(display), sizeof(igt_crtc_t));
 	igt_assert_f(display->crtcs,
 		     "Failed to allocate memory for %d CRTCs\n",
 		     igt_display_n_crtcs(display));
 
 	for (crtc_index = 0; crtc_index < resources->count_crtcs; crtc_index++) {
-		int pipe_enum = is_intel_dev ? __intel_get_pipe_from_crtc_index(drm_fd, crtc_index) : crtc_index;
+		crtc = &display->crtcs[crtc_index];
 
-		crtc = igt_crtc_for_pipe(display, pipe_enum);
-		crtc->pipe = pipe_enum;
-
-		crtc->valid = true;
 		crtc->crtc_id = resources->crtcs[crtc_index];
 		crtc->crtc_index = crtc_index;
+		crtc->pipe = is_intel_dev ? __intel_get_pipe_from_crtc_index(drm_fd, crtc_index) : crtc_index;
 	}
+
+	/* For Intel, sort the CRTCs in pipe order */
+	if (is_intel_dev)
+		qsort(display->crtcs, igt_display_n_crtcs(display),
+		      sizeof(display->crtcs[0]), crtc_pipe_compare);
 
 	drmSetClientCap(drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
 
@@ -3587,7 +3596,19 @@ bool output_is_internal_panel(igt_output_t *output)
 	}
 }
 
-igt_output_t **__igt_pipe_populate_outputs(igt_display_t *display, igt_output_t **chosen_outputs)
+static int output_crtc_pipe_compare(const void *_a, const void *_b)
+{
+	const igt_output_crtc_t *a = _a, *b = _b;
+
+	/* pipe order for valid output/crtc combos */
+	if (a->crtc && b->crtc)
+		return a->crtc->pipe - b->crtc->pipe;
+
+	/* valid combos before empty elements */
+	return !b->crtc - !a->crtc;
+}
+
+igt_output_crtc_t *__igt_output_crtc_populate(igt_display_t *display, igt_output_crtc_t *chosen_outputs)
 {
 	unsigned int full_crtc_index_mask = 0, assigned_crtc_index_mask = 0;
 	igt_output_t *output;
@@ -3633,15 +3654,17 @@ igt_output_t **__igt_pipe_populate_outputs(igt_display_t *display, igt_output_t 
 					/* We found an unassigned CRTC, use it! */
 					found = true;
 					assigned_crtc_index_mask |= 1 << crtc->crtc_index;
-					chosen_outputs[crtc->pipe] = output;
-				} else if (!chosen_outputs[crtc->pipe] ||
-					   output_is_internal_panel(chosen_outputs[crtc->pipe])) {
+					chosen_outputs[crtc->crtc_index].output = output;
+					chosen_outputs[crtc->crtc_index].crtc = crtc;
+				} else if (!chosen_outputs[crtc->crtc_index].output ||
+					   output_is_internal_panel(chosen_outputs[crtc->crtc_index].output)) {
 					/*
 					 * Overwrite internal panel if not
 					 * assigned, external outputs are faster
 					 * to do modesets
 					 */
-					chosen_outputs[crtc->pipe] = output;
+					chosen_outputs[crtc->crtc_index].output = output;
+					chosen_outputs[crtc->crtc_index].crtc = crtc;
 				}
 			}
 
@@ -3650,6 +3673,11 @@ igt_output_t **__igt_pipe_populate_outputs(igt_display_t *display, igt_output_t 
 					 igt_output_name(output));
 		}
 	}
+
+	/* For Intel, sort the output/crtc combos in pipe order */
+	if (is_intel_device(display->drm_fd))
+		qsort(chosen_outputs, igt_display_n_crtcs(display),
+		      sizeof(*chosen_outputs), output_crtc_pipe_compare);
 
 	return chosen_outputs;
 }
@@ -3664,12 +3692,15 @@ igt_output_t **__igt_pipe_populate_outputs(igt_display_t *display, igt_output_t 
  */
 igt_output_t *igt_get_single_output_for_crtc(igt_crtc_t *crtc)
 {
-	igt_display_t *display = crtc->display;
-	igt_output_t *chosen_outputs[igt_display_n_crtcs(display)];
+	igt_output_t *output;
+	igt_crtc_t *iter;
 
-	__igt_pipe_populate_outputs(display, chosen_outputs);
+	for_each_crtc_with_single_output(crtc->display, iter, output) {
+		if (iter == crtc)
+			return output;
+	}
 
-	return chosen_outputs[crtc->pipe];
+	return NULL;
 }
 
 static igt_output_t *igt_crtc_get_output(igt_crtc_t *crtc)
@@ -5254,6 +5285,11 @@ igt_pipe_crc_t *igt_crtc_crc_new_nonblock(igt_crtc_t *crtc, const char *source)
 	return igt_pipe_crc_new_nonblock(crtc->display->drm_fd, crtc->crtc_index, source);
 }
 
+int igt_crtc_debugfs_dir(igt_crtc_t *crtc)
+{
+	return igt_debugfs_crtc_dir(crtc->display->drm_fd, crtc->crtc_index);
+}
+
 const char *igt_crtc_name(igt_crtc_t *crtc)
 {
 	if (crtc == NULL)
@@ -5279,15 +5315,6 @@ void igt_output_set_crtc(igt_output_t *output, igt_crtc_t *crtc)
 
 	if (output->pending_crtc)
 		old_crtc = igt_output_get_driving_crtc(output);
-
-	/*
-	 * Ensure pending_crtc is always valid.
-	 *
-	 * FIXME: Ensure we only have valid crtc objects around in general, so
-	 * we can remove this check.
-	 */
-	if (crtc && !crtc->valid)
-		crtc = NULL;
 
 	LOG(display, "%s: set_crtc(%s)\n", igt_output_name(output),
 	    igt_crtc_name(crtc));
@@ -6592,6 +6619,38 @@ bool igt_get_i915_edp_lobf_status(int drmfd, char *connector_name)
 }
 
 /**
+ * igt_is_aux_less_alpm_enabled
+ * @drmfd: A drm file descriptor
+ * @connector_name: Name of the libdrm connector we're going to use
+ *
+ * Check if Aux-less ALPM (Advanced Link Power Management) mode is enabled by reading
+ * the i915_edp_lobf_info debugfs.
+ *
+ * Return: True if aux-less ALPM is enabled.
+ */
+bool igt_is_aux_less_alpm_enabled(int drmfd, char *connector_name)
+{
+	char buf[256];
+	int fd, res;
+
+	fd = igt_debugfs_connector_dir(drmfd, connector_name, O_RDONLY);
+	if (fd < 0)
+		return false;
+
+	res = igt_debugfs_simple_read(fd, "i915_edp_lobf_info", buf, sizeof(buf));
+	close(fd);
+
+	if (res <= 0) {
+		igt_info("Failed to read i915_edp_lobf_info for %s\n", connector_name);
+		return false;
+	}
+
+	buf[res < sizeof(buf) ? res : sizeof(buf) - 1] = '\0';
+
+	return strstr(buf, "Aux-less alpm status: enabled");
+}
+
+/**
  * igt_get_output_max_bpc:
  * @drmfd: A drm file descriptor
  * @connector_name: Name of the libdrm connector we're going to use
@@ -6638,7 +6697,7 @@ unsigned int igt_get_crtc_current_bpc(igt_crtc_t *crtc)
 	int fd, res;
 	unsigned int current;
 
-	fd = igt_debugfs_crtc_dir(drmfd, crtc->pipe, O_RDONLY);
+	fd = igt_crtc_debugfs_dir(crtc);
 	igt_assert(fd >= 0);
 
 	if (is_intel_device(drmfd))
@@ -7120,9 +7179,9 @@ bool igt_has_force_joiner_debugfs(int drmfd, char *conn_name)
  * @drmfd: file descriptor of the DRM device.
  * @connector_name: connector to check.
  *
- * Checks if the force big joiner is enabled.
+ * Checks if the force joiner is enabled.
  *
- * Returns: True if the force big joiner is enabled, False otherwise.
+ * Returns: True if the force joiner is enabled, False otherwise.
  */
 bool igt_check_force_joiner_status(int drmfd, char *connector_name)
 {
@@ -7138,15 +7197,15 @@ bool igt_check_force_joiner_status(int drmfd, char *connector_name)
 		return false;
 	}
 
-	ret = igt_debugfs_simple_read(debugfs_fd, "i915_bigjoiner_force_enable", buf, sizeof(buf));
+	ret = igt_debugfs_simple_read(debugfs_fd, "i915_joiner_force_enable", buf, sizeof(buf));
 	close(debugfs_fd);
 
 	if (ret < 0) {
-		igt_debug("Could not read i915_bigjoiner_force_enable for connector: %s\n", connector_name);
+		igt_debug("Could not read i915_joiner_force_enable for connector: %s\n", connector_name);
 		return false;
 	}
 
-	return strstr(buf, "Y");
+	return (atoi(buf) > 1);
 }
 
 /**
@@ -7235,9 +7294,9 @@ bool igt_check_bigjoiner_support(igt_display_t *display)
 				}
 			}
 
-			if (!igt_crtc_for_pipe(display, pipes[i].idx + 1)->valid) {
+			if (!igt_crtc_for_pipe(display, pipes[i].idx + 1)) {
 				igt_info("Consecutive pipe-%s: Fused-off, couldn't be used as a Bigjoiner Secondary.\n",
-					 igt_crtc_name(igt_crtc_for_pipe(display, pipes[i].idx + 1)));
+					 kmstest_pipe_name(pipes[i].idx + 1));
 				return false;
 			}
 
@@ -7257,9 +7316,9 @@ bool igt_check_bigjoiner_support(igt_display_t *display)
 				 max_dotclock, pipes[i - 1].force_joiner ? "Yes" : "No");
 			kmstest_dump_mode(pipes[i - 1].mode);
 
-			if (!igt_crtc_for_pipe(display, pipes[i - 1].idx + 1)->valid) {
+			if (!igt_crtc_for_pipe(display, pipes[i - 1].idx + 1)) {
 				igt_info("Consecutive pipe-%s: Fused-off, couldn't be used as a Bigjoiner Secondary.\n",
-					 igt_crtc_name(igt_crtc_for_pipe(display, pipes[i - 1].idx + 1)));
+					 kmstest_pipe_name(pipes[i - 1].idx + 1));
 				return false;
 			}
 
@@ -8015,6 +8074,30 @@ igt_crtc_t *igt_crtc_for_crtc_id(igt_display_t *display, uint32_t crtc_id)
 	return NULL;
 }
 
+igt_crtc_t *igt_crtc_for_crtc_index(igt_display_t *display, int crtc_index)
+{
+	igt_crtc_t *crtc;
+
+	for_each_crtc(display, crtc) {
+		if (crtc->crtc_index == crtc_index)
+			return crtc;
+	}
+
+	return NULL;
+}
+
+igt_crtc_t *igt_crtc_for_pipe(igt_display_t *display, enum pipe pipe)
+{
+	igt_crtc_t *crtc;
+
+	for_each_crtc(display, crtc) {
+		if (crtc->pipe == pipe)
+			return crtc;
+	}
+
+	return NULL;
+}
+
 /*
  * igt_first_crtc:
  * @display: pointer to igt_display_t
@@ -8027,6 +8110,8 @@ igt_crtc_t *igt_first_crtc(igt_display_t *display)
 
 	for_each_crtc(display, crtc)
 		return crtc;
+
+	igt_skip("No CRTCs on device\n");
 
 	return NULL;
 }
@@ -8048,6 +8133,8 @@ igt_crtc_t *igt_first_crtc_with_single_output(igt_display_t *display, igt_output
 		*ret_output = output;
 		return crtc;
 	}
+
+	igt_skip("No valid CRTC/output combinations\n");
 
 	*ret_output = NULL;
 

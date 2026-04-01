@@ -9,9 +9,18 @@
 #include "igt_psr.h"
 
 #include "intel_fbc.h"
-#include "intel_wa.h"
 
 #define FBC_STATUS_BUF_LEN 128
+
+void intel_fbc_enable(igt_display_t *display)
+{
+	igt_set_module_param_int(display->drm_fd, "enable_fbc", 1);
+}
+
+void intel_fbc_disable(igt_display_t *display)
+{
+	igt_set_module_param_int(display->drm_fd, "enable_fbc", 0);
+}
 
 /**
  * intel_fbc_supported:
@@ -27,7 +36,7 @@ bool intel_fbc_supported(igt_crtc_t *crtc)
 	char buf[FBC_STATUS_BUF_LEN];
 	int dir;
 
-	dir = igt_debugfs_crtc_dir(crtc->display->drm_fd, crtc->crtc_index, O_DIRECTORY);
+	dir = igt_crtc_debugfs_dir(crtc);
 	igt_require_fd(dir);
 	igt_debugfs_simple_read(dir, "i915_fbc_status", buf, sizeof(buf));
 	close(dir);
@@ -44,7 +53,7 @@ static bool _intel_fbc_is_enabled(igt_crtc_t *crtc, int log_level, char *last_fb
 	bool print = true;
 	int dir;
 
-	dir = igt_debugfs_crtc_dir(crtc->display->drm_fd, crtc->crtc_index, O_DIRECTORY);
+	dir = igt_crtc_debugfs_dir(crtc);
 	igt_require_fd(dir);
 	igt_debugfs_simple_read(dir, "i915_fbc_status", buf, sizeof(buf));
 	close(dir);
@@ -102,7 +111,7 @@ bool intel_fbc_wait_until_enabled(igt_crtc_t *crtc)
 /**
  * intel_fbc_max_plane_size
  *
- * @fd: fd of the device
+ * @display: display pointer
  * @width: To get the max supported width
  * @height: To get the max supported height
  *
@@ -111,8 +120,9 @@ bool intel_fbc_wait_until_enabled(igt_crtc_t *crtc)
  * Returns:
  * None
  */
-void intel_fbc_max_plane_size(int fd, uint32_t *width, uint32_t *height)
+static void intel_fbc_max_plane_size(igt_display_t *display, uint32_t *width, uint32_t *height)
 {
+	int fd = display->drm_fd;
 	const uint32_t dev_id = intel_get_drm_devid(fd);
 	const struct intel_device_info *info = intel_get_device_info(dev_id);
 	int ver = info->graphics_ver;
@@ -136,7 +146,7 @@ void intel_fbc_max_plane_size(int fd, uint32_t *width, uint32_t *height)
 /**
  * intel_fbc_plane_size_supported
  *
- * @fd: fd of the device
+ * @display: display pointer
  * @width: width of the plane to be checked
  * @height: height of the plane to be checked
  *
@@ -145,11 +155,11 @@ void intel_fbc_max_plane_size(int fd, uint32_t *width, uint32_t *height)
  * Returns:
  * true if plane size is within the range as per the FBC supported size restrictions per platform
  */
-bool intel_fbc_plane_size_supported(int fd, uint32_t width, uint32_t height)
+bool intel_fbc_plane_size_supported(igt_display_t *display, uint32_t width, uint32_t height)
 {
 	unsigned int max_w, max_h;
 
-	intel_fbc_max_plane_size(fd, &max_w, &max_h);
+	intel_fbc_max_plane_size(display, &max_w, &max_h);
 
 	return width <= max_w && height <= max_h;
 }
@@ -157,7 +167,7 @@ bool intel_fbc_plane_size_supported(int fd, uint32_t width, uint32_t height)
 /**
  * intel_fbc_supported_for_psr_mode
  *
- * @disp_ver: Display version
+ * @display: display pointer
  * @mode: psr mode
  *
  * FBC and PSR1/PSR2/PR combination support depends on the display version.
@@ -165,9 +175,14 @@ bool intel_fbc_plane_size_supported(int fd, uint32_t width, uint32_t height)
  * Returns:
  * true if FBC and the given PSR mode can be enabled together in a platform
  */
-bool intel_fbc_supported_for_psr_mode(int disp_ver, enum psr_mode mode)
+bool intel_fbc_supported_for_psr_mode(igt_display_t *display, enum psr_mode mode)
 {
+	uint32_t devid;
+	int disp_ver;
 	bool fbc_supported = true;
+
+	devid = intel_get_drm_devid(display->drm_fd);
+	disp_ver = intel_display_ver(devid);
 
 	switch(mode) {
 	case PSR_MODE_1:
@@ -197,30 +212,4 @@ bool intel_fbc_supported_for_psr_mode(int disp_ver, enum psr_mode mode)
 	}
 
 	return fbc_supported;
-}
-
-/**
- * intel_is_fbc_disabled_by_wa
- *
- * @fd: fd of the device
- *
- * This function check if WA is present on some GT, which in turn make
- * FBC not possible
- *
- * Returns:
- * true: if WA is applied and FBC id disabled
- * false: otherwise
- */
-bool intel_is_fbc_disabled_by_wa(int fd)
-{
-	int wa;
-	const char *wa_fbc_disabled = "16023588340";
-
-	if (!is_xe_device(fd))
-		return false;
-
-	wa = igt_has_intel_wa(fd, wa_fbc_disabled);
-	igt_assert_f(wa >= 0, "WA path not found on GTs\n");
-
-	return wa == 1;
 }

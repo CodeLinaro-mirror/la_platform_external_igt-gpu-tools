@@ -105,7 +105,7 @@ static bool check_support(data_t *data)
 			return false;
 		}
 
-		if (!intel_fbc_plane_size_supported(data->drm_fd,
+		if (!intel_fbc_plane_size_supported(&data->display,
 						    data->mode->hdisplay,
 						    data->mode->vdisplay)) {
 			igt_info("Plane size not supported as per FBC size restrictions\n");
@@ -120,14 +120,14 @@ static bool check_support(data_t *data)
 			return false;
 		}
 		if (!psr_sink_support(data->drm_fd, data->debugfs_fd,
-				      PSR_MODE_1, NULL)) {
-			igt_info("Output doesn't support PSR\n");
+				      PSR_MODE_1, data->output)) {
+			igt_info("Output %s doesn't support PSR\n", igt_output_name(data->output));
 			return false;
 		}
 		return true;
 
 	case FEATURE_DRRS:
-		if (!(intel_is_drrs_supported(data->drm_fd, data->crtc->pipe) &&
+		if (!(intel_is_drrs_supported(data->crtc) &&
 		      intel_output_has_drrs(data->drm_fd, data->output))) {
 			igt_info("Output doesn't support DRRS\n");
 			return false;
@@ -147,13 +147,13 @@ static void enable_feature(data_t *data)
 	case FEATURE_NONE:
 		break;
 	case FEATURE_FBC:
-		intel_fbc_enable(data->drm_fd);
+		intel_fbc_enable(&data->display);
 		break;
 	case FEATURE_PSR:
-		psr_enable(data->drm_fd, data->debugfs_fd, PSR_MODE_1, NULL);
+		psr_enable(data->drm_fd, data->debugfs_fd, PSR_MODE_1, data->output);
 		break;
 	case FEATURE_DRRS:
-		intel_drrs_enable(data->drm_fd, data->crtc->pipe);
+		intel_drrs_enable(data->crtc);
 		break;
 	case FEATURE_DEFAULT:
 		break;
@@ -173,11 +173,11 @@ static void check_feature_enabled(data_t *data)
 		break;
 	case FEATURE_PSR:
 		igt_require(!psr_disabled_check(data->debugfs_fd));
-		igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_1, NULL),
+		igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_1, data->output),
 			     "PSR still disabled\n");
 		break;
 	case FEATURE_DRRS:
-		igt_assert_f(!intel_is_drrs_inactive(data->drm_fd, data->crtc->pipe),
+		igt_assert_f(!intel_is_drrs_inactive(data->crtc),
 			     "DRRS INACTIVE\n");
 		break;
 	case FEATURE_DEFAULT:
@@ -203,7 +203,7 @@ static void check_feature(data_t *data)
 		psr_sink_error_check(data->debugfs_fd, PSR_MODE_1, data->output);
 		break;
 	case FEATURE_DRRS:
-		igt_assert_f(!intel_is_drrs_inactive(data->drm_fd, data->crtc->pipe),
+		igt_assert_f(!intel_is_drrs_inactive(data->crtc),
 			     "DRRS INACTIVE\n");
 		break;
 	case FEATURE_DEFAULT:
@@ -215,12 +215,12 @@ static void check_feature(data_t *data)
 
 static void disable_features(data_t *data)
 {
-	intel_fbc_disable(data->drm_fd);
+	intel_fbc_disable(&data->display);
 
-	if (psr_sink_support(data->drm_fd, data->debugfs_fd, PSR_MODE_1, NULL))
-		psr_disable(data->drm_fd, data->debugfs_fd, NULL);
+	if (psr_sink_support(data->drm_fd, data->debugfs_fd, PSR_MODE_1, data->output))
+		psr_disable(data->drm_fd, data->debugfs_fd, data->output);
 
-	intel_drrs_disable(data->drm_fd, data->crtc->pipe);
+	intel_drrs_disable(data->crtc);
 }
 
 static void prepare(data_t *data)
