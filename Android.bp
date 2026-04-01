@@ -91,15 +91,6 @@ cc_defaults {
         "libudev-zero",
     ],
     shared_libs: ["libdrm"],
-    compile_multilib: "both",
-    multilib: {
-        lib32: {
-            suffix: "32",
-        },
-        lib64: {
-            suffix: "64",
-        },
-    },
     local_include_dirs: [
         "include",
         "include/drm-uapi",
@@ -109,6 +100,28 @@ cc_defaults {
         "lib/vendor",
         "tests",
     ],
+}
+
+cc_defaults {
+    name: "igt-gpu-tools-test-defaults",
+    defaults: ["igt-gpu-tools-defaults"],
+    static_libs: ["igt-gpu-tools"],
+    compile_multilib: "both",
+    multilib: {
+        lib32: {
+            suffix: "32",
+        },
+        lib64: {
+            suffix: "64",
+        },
+    },
+}
+
+cc_defaults {
+    name: "igt-gpu-tools-binary-defaults",
+    defaults: ["igt-gpu-tools-defaults"],
+    static_libs: ["igt-gpu-tools"],
+    compile_multilib: "64",
 }
 
 cc_library_static {
@@ -255,12 +268,6 @@ cc_library_static {
         "lib",
         "lib/vendor",
     ],
-}
-
-cc_defaults {
-    name: "igt-gpu-tools-test-defaults",
-    defaults: ["igt-gpu-tools-defaults"],
-    static_libs: ["igt-gpu-tools"],
 }
 
 cc_test {
@@ -873,9 +880,9 @@ cc_test {
     srcs: ["tools/lsgpu.c"],
 }
 
-cc_test {
+cc_binary {
     name: "gputop",
-    defaults: ["igt-gpu-tools-test-defaults"],
+    defaults: ["igt-gpu-tools-binary-defaults"],
     srcs: ["tools/gputop.c"],
 }
 
