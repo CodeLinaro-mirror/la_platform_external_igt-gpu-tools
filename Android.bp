@@ -344,12 +344,6 @@ cc_test {
 }
 
 cc_test {
-    name: "drm_mm",
-    defaults: ["igt-gpu-tools-test-defaults"],
-    srcs: ["tests/drm_mm.c"],
-}
-
-cc_test {
     name: "drm_read",
     defaults: ["igt-gpu-tools-test-defaults"],
     srcs: ["tests/drm_read.c"],
@@ -499,12 +493,6 @@ cc_test {
     name: "kms_getfb",
     defaults: ["igt-gpu-tools-test-defaults"],
     srcs: ["tests/kms_getfb.c"],
-}
-
-cc_test {
-    name: "kms_hdmi_inject",
-    defaults: ["igt-gpu-tools-test-defaults"],
-    srcs: ["tests/kms_hdmi_inject.c"],
 }
 
 cc_test {
