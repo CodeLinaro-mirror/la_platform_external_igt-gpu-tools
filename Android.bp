@@ -64,6 +64,8 @@ cc_defaults {
             cflags: [
                 "-DTARGET_CPU_PLATFORM=\"riscv64\"",
             ],
+            // http://b/507673382
+            enabled: false,
         },
         x86: {
             cflags: [
