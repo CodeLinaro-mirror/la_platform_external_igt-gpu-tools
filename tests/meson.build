@@ -314,6 +314,7 @@ intel_xe_progs = [
 	'xe_huc_copy',
 	'xe_intel_bb',
 	'xe_live_ktest',
+	'xe_madvise',
 	'xe_media_fill',
 	'xe_mmap',
         'xe_module_load',
@@ -321,6 +322,7 @@ intel_xe_progs = [
 	'xe_noexec_ping_pong',
         'xe_non_msix',
 	'xe_oa',
+	'xe_page_reclaim',
 	'xe_pat',
 	'xe_peer2peer',
 	'xe_pm',
@@ -357,6 +359,7 @@ intel_xe_eudebug_progs = [
 ]
 
 if build_xe_eudebug
+	build_info += 'Xe EUdebug **experimental** tests enabled.'
 	intel_xe_progs += intel_xe_eudebug_progs
 endif
 
@@ -453,7 +456,6 @@ endforeach
 intel_progs = intel_i915_xe_progs
 intel_progs += intel_i915_progs + intel_kms_progs
 if build_xe
-	build_info += 'Xe **experimental** tests enabled.'
 	intel_progs += intel_xe_progs
 endif
 

@@ -585,8 +585,7 @@ check_scaling_pipe_plane_rot(data_t *d, igt_plane_t *plane,
 	int w, h;
 	int width, height;
 
-	for_each_connector_mode(output) {
-		mode = &output->config.connector->modes[j__];
+	for_each_connector_mode(output, mode) {
 		igt_output_override_mode(output, mode);
 		igt_debug("Trying mode %dx%d\n",
 			  mode->hdisplay, mode->vdisplay);
@@ -801,16 +800,16 @@ test_scaler_with_pixel_format_crtc(data_t *d, double sf_plane,
 
 	for_each_plane_on_crtc(crtc, plane) {
 		struct igt_vec tested_formats;
+		int iteration = 0;
+		uint32_t format;
 
 		if (plane->type == DRM_PLANE_TYPE_CURSOR)
 			continue;
 
 		igt_vec_init(&tested_formats, sizeof(uint32_t));
 
-		for (int j = 0; j < plane->drm_plane->count_formats; j++) {
-			uint32_t format = plane->drm_plane->formats[j];
-
-			if (!test_crtc_iteration(d, crtc, j))
+		for_each_plane_format(plane, format) {
+			if (!test_crtc_iteration(d, crtc, iteration++))
 				continue;
 
 			if (test_format(d, &tested_formats, format) &&
@@ -946,8 +945,7 @@ test_planes_scaling_combo(data_t *d, double sf_plane1,
 	cleanup_crtc(d);
 
 	igt_output_set_crtc(output, crtc);
-	for_each_connector_mode(output) {
-		mode = &output->config.connector->modes[j__];
+	for_each_connector_mode(output, mode) {
 		igt_output_override_mode(output, mode);
 		igt_debug("Trying mode %dx%d\n",
 			  mode->hdisplay, mode->vdisplay);
@@ -1223,21 +1221,20 @@ static void invalid_parameter_tests(data_t *d)
 
 static drmModeModeInfo *find_mode(data_t *data, igt_output_t *output, const struct invalid_paramtests *test)
 {
-	drmModeModeInfo *mode = NULL;
+	drmModeModeInfo *found = NULL, *mode;
 
-	for (int i = 0; i < output->config.connector->count_modes; i++) {
-		if (output->config.connector->modes[i].hdisplay == test->planesize[0] &&
-		    output->config.connector->modes[i].vdisplay == test->planesize[1] &&
-		    output->config.connector->modes[i].vrefresh >= test->vrefresh) {
-			if (mode &&
-			    mode->vrefresh < output->config.connector->modes[i].vrefresh)
+	for_each_connector_mode(output, mode) {
+		if (mode->hdisplay == test->planesize[0] &&
+		    mode->vdisplay == test->planesize[1] &&
+		    mode->vrefresh >= test->vrefresh) {
+			if (found && found->vrefresh < mode->vrefresh)
 				continue;
 
-			mode = &output->config.connector->modes[i];
+			found = mode;
 		}
 	}
 
-	return mode;
+	return found;
 }
 
 /*

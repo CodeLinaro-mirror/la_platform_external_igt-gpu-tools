@@ -378,8 +378,8 @@ extern const char * const igt_plane_prop_names[];
  */
 extern const char * const igt_colorop_prop_names[];
 
-typedef struct igt_display igt_display_t;
-typedef struct igt_crtc igt_crtc_t;
+typedef struct _igt_display igt_display_t;
+typedef struct _igt_crtc igt_crtc_t;
 typedef uint32_t igt_fixed_t;			/* 16.16 fixed point */
 
 #define IGT_NUM_PLANE_COLOR_PIPELINES 4
@@ -409,9 +409,9 @@ static inline bool igt_rotation_90_or_270(igt_rotation_t rotation)
 	return rotation & (IGT_ROTATION_90 | IGT_ROTATION_270);
 }
 
-typedef struct igt_plane igt_plane_t;
+typedef struct _igt_plane igt_plane_t;
 
-typedef struct igt_colorop {
+typedef struct {
 	uint32_t id;
 	igt_plane_t *plane;
 
@@ -423,10 +423,10 @@ typedef struct igt_colorop {
 
 } igt_colorop_t;
 
-typedef struct igt_plane {
+typedef struct _igt_plane {
 	/*< private >*/
 	igt_crtc_t *crtc;
-	struct igt_plane *ref;
+	igt_plane_t *ref;
 	int index;
 	/* capabilities */
 	int type;
@@ -470,7 +470,7 @@ typedef struct igt_plane {
 /*
  * This struct represents a hardware pipe
  */
-struct igt_crtc {
+struct _igt_crtc {
 	igt_display_t *display;
 	/* ID of a hardware pipe */
 	enum pipe pipe;
@@ -516,7 +516,7 @@ typedef struct {
 	igt_crtc_t *crtc;
 } igt_output_crtc_t;
 
-struct igt_display {
+struct _igt_display {
 	int drm_fd;
 	int log_shift;
 	int n_crtcs;
@@ -550,6 +550,9 @@ typedef struct {
 typedef struct {
 	int max;
 	int old;
+	int color_flag;
+	struct igt_fb green;
+	struct igt_fb red;
 	igt_output_t *output;
 	char path[PATH_MAX];
 	char backlight_dir_path[PATH_MAX];
@@ -689,9 +692,10 @@ static inline bool igt_crtc_connector_valid(igt_crtc_t *crtc, igt_output_t *outp
  *
  * This for loop iterates over all outputs.
  */
-#define for_each_output(display, output)		\
-	for (int i__ = 0;  assert(igt_can_fail()), i__ < (display)->n_outputs; i__++)	\
-		for_each_if (((output) = (&(display)->outputs[i__])))
+#define for_each_output(display, output) \
+	for ((output) = &(display)->outputs[0]; \
+	     (output) < &(display)->outputs[(display)->n_outputs]; \
+	     (output)++)
 
 /**
  * for_each_connected_output:
@@ -802,12 +806,27 @@ igt_output_crtc_t *__igt_output_crtc_populate(igt_display_t *display,
 /**
  * for_each_connector_mode:
  * @output: Output to enumerate available modes.
+ * @mode: The enumerated mode.
  *
  * This for loop iterates over all modes associated to the given @output.
  * If there are no mode available for this output, nothing happens.
  */
-#define for_each_connector_mode(output)		\
-	for (int j__ = 0;  j__ < output->config.connector->count_modes; j__++)
+#define for_each_connector_mode(output, mode) \
+	for ((mode) = &(output)->config.connector->modes[0]; \
+	     (mode) < &(output)->config.connector->modes[(output)->config.connector->count_modes]; \
+	     (mode)++)
+
+/**
+ * for_each_plane_format:
+ * @plane: a pointer to an #igt_plane_t structure
+ * @format: format iterator
+ *
+ * This for loop iterates over all formats supported by @plane.
+ */
+#define for_each_plane_format(plane, format) \
+	for (int __i = 0; __i < (plane)->drm_plane->count_formats; __i++) \
+		for_each_if (((format) = (plane)->drm_plane->formats[__i], \
+			      1))
 
 #define IGT_FIXED(i,f)	((i) << 16 | (f))
 

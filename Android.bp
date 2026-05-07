@@ -163,6 +163,7 @@ cc_library_static {
         "lib/igt_facts.c",
         "lib/igt_gt.c",
         "lib/igt_halffloat.c",
+        "lib/igt_hdr.c",
         "lib/igt_hwmon.c",
         "lib/igt_fs.c",
         "lib/igt_matrix.c",

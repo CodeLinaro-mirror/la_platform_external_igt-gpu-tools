@@ -439,7 +439,7 @@ static void setup_parms(data_t *data, igt_crtc_t *crtc,
 		if (cursor_width == sprite_width &&
 		    cursor_height == sprite_height) {
 			igt_plane_t *removed_plane = NULL;
-			igt_assert_f(n_planes >= 3, "No planes left to proceed with!");
+			igt_assert_f(n_planes >= 3, "No planes left to proceed with!\n");
 			if (n_overlays > 0) {
 				uint32_t plane_to_remove = hars_petruska_f54_1_random_unsafe_max(n_overlays);
 				removed_plane = &crtc->planes[overlays[plane_to_remove]];
@@ -835,10 +835,10 @@ static void commit_display(data_t *data, unsigned event_mask, bool nonblocking)
 
 static void unset_output_pipe(igt_display_t *display)
 {
-	int i;
+	igt_output_t *output;
 
-	for (i = 0; i < display->n_outputs; i++)
-		igt_output_set_crtc(&display->outputs[i], NULL);
+	for_each_output(display, output)
+		igt_output_set_crtc(output, NULL);
 }
 
 static unsigned set_combinations(data_t *data, unsigned mask, struct igt_fb *fb)

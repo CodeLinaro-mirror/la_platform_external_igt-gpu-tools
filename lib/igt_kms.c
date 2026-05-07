@@ -2913,6 +2913,7 @@ void igt_display_reset_outputs(igt_display_t *display)
 			free(config->connector_path);
 		}
 		free(display->outputs);
+		display->n_outputs = 0;
 	}
 
 	resources = drmModeGetResources(display->drm_fd);
@@ -2980,6 +2981,7 @@ void igt_display_reset_outputs(igt_display_t *display)
 
 				igt_swap(*old_primary, *new_primary);
 				igt_swap(old_primary->index, new_primary->index);
+				igt_swap(old_primary, new_primary);
 
 				igt_assert_neq(old_primary->index, 0);
 				igt_assert_eq(new_primary->index, 0);
@@ -3194,6 +3196,8 @@ void igt_display_require(igt_display_t *display, int drm_fd)
 
 	if (drmSetClientCap(drm_fd, LOCAL_DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1) == 0)
 		display->has_virt_cursor_plane = 1;
+	if (drmSetClientCap(drm_fd, DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1) == 0)
+		display->has_plane_color_pipeline = 1;
 
 	plane_resources = drmModeGetPlaneResources(display->drm_fd);
 	igt_assert(plane_resources);
@@ -4012,7 +4016,7 @@ static int igt_primary_plane_commit_legacy(igt_plane_t *primary,
 					   igt_crtc_t *crtc,
 					   bool fail_on_error)
 {
-	struct igt_display *display = primary->crtc->display;
+	igt_display_t *display = primary->crtc->display;
 	igt_output_t *output = igt_crtc_get_output(crtc);
 	drmModeModeInfo *mode;
 	uint32_t fb_id, crtc_id;
@@ -5361,16 +5365,17 @@ bool __override_all_active_output_modes_to_fit_bw(igt_display_t *display,
 						  int base)
 {
 	igt_output_t *output = NULL;
+	drmModeModeInfo *mode;
 
 	if (base >= n_outputs)
 		return false;
 
 	output = outputs[base];
 
-	for_each_connector_mode(output) {
+	for_each_connector_mode(output, mode) {
 		int ret;
 
-		igt_output_override_mode(output, &output->config.connector->modes[j__]);
+		igt_output_override_mode(output, mode);
 
 		if (__override_all_active_output_modes_to_fit_bw(display, outputs, n_outputs, base + 1))
 			return true;
@@ -6791,11 +6796,12 @@ bool igt_max_bpc_constraint(igt_display_t *display, igt_crtc_t *crtc,
 			    igt_output_t *output, int bpc)
 {
 	drmModeConnector *connector = output->config.connector;
+	drmModeModeInfo *mode;
 
 	igt_sort_connector_modes(connector, sort_drm_modes_by_clk_dsc);
 
-	for_each_connector_mode(output) {
-		igt_output_override_mode(output, &connector->modes[j__]);
+	for_each_connector_mode(output, mode) {
+		igt_output_override_mode(output, mode);
 
 		if (is_intel_device(display->drm_fd) &&
 		    !igt_check_bigjoiner_support(display))
@@ -7502,10 +7508,11 @@ int igt_crtc_num_scalers(igt_crtc_t *crtc)
 		 * as a rough approximation of the # of scalars.. it may
 		 * undercount on some hw, but it will not overcount
 		 */
-		for_each_plane_on_crtc(crtc,
-				       plane) {
-			for (unsigned i = 0; i < plane->format_mod_count; i++) {
-				if (igt_format_is_yuv(plane->formats[i])) {
+		for_each_plane_on_crtc(crtc, plane) {
+			uint32_t format;
+
+			for_each_plane_format(plane, format) {
+				if (igt_format_is_yuv(format)) {
 					num_scalers++;
 					break;
 				}
