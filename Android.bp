@@ -469,6 +469,12 @@ cc_test {
 }
 
 cc_test {
+    name: "kms_explicit_fence",
+    defaults: ["igt-gpu-tools-test-defaults"],
+    srcs: ["tests/kms_explicit_fence.c"],
+}
+
+cc_test {
     name: "kms_feature_discovery",
     defaults: ["igt-gpu-tools-test-defaults"],
     srcs: ["tests/kms_feature_discovery.c"],
