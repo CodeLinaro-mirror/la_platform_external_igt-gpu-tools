@@ -72,6 +72,7 @@ void igt_v3d_free_bo(int fd, struct v3d_bo *bo);
 /* IOCTL wrappers */
 uint32_t igt_v3d_get_bo_offset(int fd, uint32_t handle);
 uint32_t igt_v3d_get_param(int fd, enum drm_v3d_param param);
+uint32_t igt_v3d_get_version(int fd);
 void *igt_v3d_mmap_bo(int fd, uint32_t handle, uint32_t size, unsigned prot);
 
 void igt_v3d_bo_mmap(int fd, struct v3d_bo *bo);
@@ -79,7 +80,7 @@ void igt_v3d_bo_mmap(int fd, struct v3d_bo *bo);
 void igt_v3d_wait_bo(int fd, struct v3d_bo *bo, uint64_t timeout_ns);
 
 uint32_t igt_v3d_perfmon_create(int fd, uint32_t ncounters, uint8_t *counters);
-void igt_v3d_perfmon_get_values(int fd, uint32_t id);
+void igt_v3d_perfmon_get_values(int fd, uint32_t id, uint64_t *values);
 void igt_v3d_perfmon_destroy(int fd, uint32_t id);
 
 void igt_v3d_set_multisync(struct drm_v3d_multi_sync *ms, enum v3d_queue wait_stage);
