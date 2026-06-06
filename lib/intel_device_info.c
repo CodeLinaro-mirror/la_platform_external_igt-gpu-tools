@@ -521,6 +521,7 @@ static const struct intel_device_info intel_battlemage_info = {
 	.display_ver = 14,
 	.has_4tile = true,
 	.has_flatccs = true,
+	.has_oam = true,
 	.is_battlemage = true,
 	.codename = "battlemage",
 	.cmds_info = &xe2_cmds_info,
@@ -532,8 +533,55 @@ static const struct intel_device_info intel_pantherlake_info = {
 	.display_ver = 30,
 	.has_4tile = true,
 	.has_flatccs = true,
+	.has_oam = true,
 	.is_pantherlake = true,
 	.codename = "pantherlake",
+	.cmds_info = &xe2_cmds_info,
+};
+
+static const struct intel_device_info intel_wildcatlake_info = {
+	.graphics_ver = 30,
+	.graphics_rel = 3,
+	.display_ver = 30,
+	.has_4tile = true,
+	.has_flatccs = true,
+	.has_oam = true,
+	.is_wildcatlake = true,
+	.codename = "wildcatlake",
+	.cmds_info = &xe2_cmds_info,
+};
+
+static const struct intel_device_info intel_novalake_s_info = {
+	.graphics_ver = 30,
+	.graphics_rel = 04,
+	.display_ver = 35,
+	.has_4tile = true,
+	.has_oam = true,
+	.has_flatccs = true,
+	.is_novalake_s = true,
+	.codename = "novalake_s",
+	.cmds_info = &xe2_cmds_info,
+};
+
+static const struct intel_device_info intel_novalake_p_info = {
+	.graphics_ver = 35,
+	.graphics_rel = 10,
+	.display_ver = 35,
+	.has_4tile = true,
+	.has_oam = true,
+	.has_flatccs = true,
+	.is_novalake_p = true,
+	.codename = "novalake_p",
+	.cmds_info = &xe2_cmds_info,
+};
+
+static const struct intel_device_info intel_crescentisland_info = {
+	.graphics_ver = 35,
+	.graphics_rel = 11,
+	.display_ver = 0,
+	.has_oam = true,
+	.is_crescentisland = true,
+	.codename = "crescentisland",
 	.cmds_info = &xe2_cmds_info,
 };
 
@@ -654,6 +702,13 @@ static const struct pci_id_match intel_device_match[] = {
 	INTEL_BMG_IDS(INTEL_PCI_ID_INIT, &intel_battlemage_info),
 
 	INTEL_PTL_IDS(INTEL_PCI_ID_INIT, &intel_pantherlake_info),
+	INTEL_WCL_IDS(INTEL_PCI_ID_INIT, &intel_wildcatlake_info),
+
+	INTEL_NVLS_IDS(INTEL_PCI_ID_INIT, &intel_novalake_s_info),
+
+	INTEL_NVLP_IDS(INTEL_PCI_ID_INIT, &intel_novalake_p_info),
+
+	INTEL_CRI_IDS(INTEL_PCI_ID_INIT, &intel_crescentisland_info),
 
 	INTEL_PCI_ID_INIT(PCI_MATCH_ANY, &intel_generic_info),
 };

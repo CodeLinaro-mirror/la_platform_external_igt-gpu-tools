@@ -24,17 +24,17 @@
 #include "igt.h"
 #include "igt_vc4.h"
 
-igt_main
+int igt_main()
 {
 	int fd;
 
-	igt_fixture {
+	igt_fixture() {
 		fd = drm_open_driver(DRIVER_VC4);
 		igt_require(igt_vc4_is_v3d(fd));
 	}
 
 	igt_subtest("create-bo-4096") {
-		int handle = igt_vc4_create_bo(fd, PAGE_SIZE);
+		int handle = igt_vc4_create_bo(fd, VC4_GPU_PAGE_SIZE);
 		gem_close(fd, handle);
 	}
 
@@ -53,7 +53,7 @@ igt_main
 		 * to convince it to land as the only one of its size in the
 		 * kernel BO cache
 		 */
-		size_t size = 3 * PAGE_SIZE, i;
+		size_t size = 3 * VC4_GPU_PAGE_SIZE, i;
 
 		/* Make a BO and free it on our main fd. */
 		handle = igt_vc4_create_bo(fd, size);
@@ -75,6 +75,6 @@ igt_main
 		drm_close_driver(fd2);
 	}
 
-	igt_fixture
+	igt_fixture()
 		drm_close_driver(fd);
 }

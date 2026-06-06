@@ -74,18 +74,19 @@ struct rmfb_data {
  * so test this and make sure it works.
  */
 static void
-test_rmfb(struct rmfb_data *data, igt_output_t *output, enum pipe pipe, bool reopen)
+test_rmfb(struct rmfb_data *data, igt_output_t *output, igt_crtc_t *crtc,
+	  bool reopen)
 {
 	struct igt_fb fb, argb_fb;
 	igt_display_t *display = &data->display;
 	drmModeModeInfo *mode;
 	igt_plane_t *plane;
-	drmModeCrtc *crtc;
+	drmModeCrtc *drm_crtc;
 	uint64_t cursor_width, cursor_height;
 	int num_active_planes = 0;
 
 	igt_display_reset(display);
-	igt_output_set_pipe(output, pipe);
+	igt_output_set_crtc(output, crtc);
 
 	mode = igt_output_get_mode(output);
 
@@ -103,7 +104,8 @@ test_rmfb(struct rmfb_data *data, igt_output_t *output, enum pipe pipe, bool reo
 	 * because most of the modeset operations must be fast
 	 * later on.
 	 */
-	for_each_plane_on_pipe(&data->display, pipe, plane) {
+	for_each_plane_on_crtc(crtc,
+			       plane) {
 		if (plane->type == DRM_PLANE_TYPE_CURSOR) {
 			igt_plane_set_fb(plane, &argb_fb);
 			igt_fb_set_size(&argb_fb, plane, cursor_width, cursor_height);
@@ -134,11 +136,11 @@ test_rmfb(struct rmfb_data *data, igt_output_t *output, enum pipe pipe, bool reo
 
 	igt_display_commit2(&data->display, data->display.is_atomic ? COMMIT_ATOMIC : COMMIT_LEGACY);
 
-	crtc = drmModeGetCrtc(data->drm_fd, output->config.crtc->crtc_id);
+	drm_crtc = drmModeGetCrtc(data->drm_fd, output->config.crtc->crtc_id);
 
-	igt_assert_eq(crtc->buffer_id, fb.fb_id);
+	igt_assert_eq(drm_crtc->buffer_id, fb.fb_id);
 
-	drmModeFreeCrtc(crtc);
+	drmModeFreeCrtc(drm_crtc);
 
 	if (reopen) {
 		drm_close_driver(data->drm_fd);
@@ -147,19 +149,21 @@ test_rmfb(struct rmfb_data *data, igt_output_t *output, enum pipe pipe, bool reo
 		drmSetClientCap(data->drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
 		drmSetClientCap(data->drm_fd, DRM_CLIENT_CAP_ATOMIC, 1);
 
-		igt_pipe_refresh(&data->display, pipe, true);
+		igt_crtc_refresh(crtc,
+				 true);
 	} else {
 		igt_remove_fb(data->drm_fd, &fb);
 		igt_remove_fb(data->drm_fd, &argb_fb);
 	}
 
-	crtc = drmModeGetCrtc(data->drm_fd, output->config.crtc->crtc_id);
+	drm_crtc = drmModeGetCrtc(data->drm_fd, output->config.crtc->crtc_id);
 
-	igt_assert_eq(crtc->buffer_id, 0);
+	igt_assert_eq(drm_crtc->buffer_id, 0);
 
-	drmModeFreeCrtc(crtc);
+	drmModeFreeCrtc(drm_crtc);
 
-	for_each_plane_on_pipe(&data->display, pipe, plane) {
+	for_each_plane_on_crtc(crtc,
+			       plane) {
 		drmModePlanePtr planeres = drmModeGetPlane(data->drm_fd, plane->drm_plane->plane_id);
 
 		igt_assert_eq(planeres->fb_id, 0);
@@ -167,30 +171,33 @@ test_rmfb(struct rmfb_data *data, igt_output_t *output, enum pipe pipe, bool reo
 		drmModeFreePlane(planeres);
 	}
 
-	igt_output_set_pipe(output, PIPE_NONE);
+	igt_output_set_crtc(output, NULL);
 }
 
 static void
 run_rmfb_test(struct rmfb_data *data, bool reopen)
 {
 	igt_output_t *output;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	igt_display_t *display = &data->display;
 
-	for_each_pipe_with_single_output(display, pipe, output) {
+	for_each_crtc_with_single_output(display, crtc, output) {
 		igt_display_reset(display);
 
-		igt_output_set_pipe(output, pipe);
+		igt_output_set_crtc(output,
+				    crtc);
 		if (!intel_pipe_output_combo_valid(display))
 			continue;
 
-		igt_dynamic_f("pipe-%s-%s", kmstest_pipe_name(pipe),
+		igt_dynamic_f("pipe-%s-%s", igt_crtc_name(crtc),
 			      igt_output_name(output))
-			test_rmfb(data, output, pipe, reopen);
+			test_rmfb(data, output,
+				  crtc,
+				  reopen);
 	}
 }
 
-igt_main
+int igt_main()
 {
 	const struct {
 		bool reopen;
@@ -206,7 +213,7 @@ igt_main
 	struct rmfb_data data = {};
 	int i, other_fd;
 
-	igt_fixture {
+	igt_fixture() {
 		data.drm_fd = drm_open_driver_master(DRIVER_ANY);
 		/*
 		 * Prevent fb from changing underneath so we can check by
@@ -227,7 +234,7 @@ igt_main
 		}
 	}
 
-	igt_fixture {
+	igt_fixture() {
 		igt_display_fini(&data.display);
 		drm_close_driver(data.drm_fd);
 		drm_close_driver(other_fd);

@@ -487,7 +487,8 @@ static void fork_simple_stress(int fd, bool two_level_inception)
 	uint64_t ahnd0, ahnd1;
 	bool are_empty;
 
-	__intel_allocator_multiprocess_prepare();
+	igt_require_f(__intel_allocator_multiprocess_prepare(),
+		      "System does not support SYSVIPC, multiprocess mode unsupported\n");
 
 	igt_fork(child, 8) {
 		if (two_level_inception) {
@@ -809,12 +810,12 @@ struct allocators {
 	{NULL, 0},
 };
 
-igt_main
+int igt_main()
 {
 	int fd;
 	struct allocators *a;
 
-	igt_fixture {
+	igt_fixture() {
 		fd = drm_open_driver(DRIVER_INTEL | DRIVER_XE);
 		atomic_init(&next_handle, 1);
 		srandom(0xdeadbeef);
@@ -899,6 +900,6 @@ igt_main
 		gem_pool(fd);
 	}
 
-	igt_fixture
+	igt_fixture()
 		drm_close_driver(fd);
 }

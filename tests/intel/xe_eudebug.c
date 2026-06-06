@@ -20,6 +20,7 @@
 #include <sys/prctl.h>
 
 #include "igt.h"
+#include "igt_sysfs.h"
 #include "intel_pat.h"
 #include "lib/igt_syncobj.h"
 #include "xe/xe_eudebug.h"
@@ -931,11 +932,13 @@ static void test_read_event(int fd)
  *	partial unbind, unbind and unbind all operations.
  *
  * SUBTEST: multigpu-basic-client
+ * Mega feature: MultiGPU
  * Functionality: attach multiGPU
  * Description:
  *	Attach the debugger to process which opens and closes xe drm client on all Xe devices.
  *
  * SUBTEST: multigpu-basic-client-many
+ * Mega feature: MultiGPU
  * Functionality: attach multiGPU
  * Description:
  *	Simultaneously attach many debuggers to many processes on all Xe devices.
@@ -1014,7 +1017,7 @@ static void test_basic_discovery(int fd, unsigned int flags, bool match_opposite
 
 	xe_eudebug_client_wait_done(c);
 
-	xe_eudebug_debugger_stop_worker(d, 1);
+	xe_eudebug_debugger_stop_worker(d);
 
 	xe_eudebug_event_log_print(d->log, true);
 	xe_eudebug_event_log_print(c->log, true);
@@ -1154,7 +1157,7 @@ static void *discovery_race_thread(void *data)
 			igt_assert(READ_ONCE(s->debugger->event_count));
 			}
 
-			xe_eudebug_debugger_stop_worker(s->debugger, 1);
+			xe_eudebug_debugger_stop_worker(s->debugger);
 
 			igt_debug("Resources discovered: %" PRIu64 "\n", s->debugger->event_count);
 			if (!s->client->done) {
@@ -1224,7 +1227,7 @@ static void *discovery_race_thread(void *data)
 		if (READ_ONCE(s->debugger->event_count) != expected)
 			sleep(5);
 
-		xe_eudebug_debugger_stop_worker(s->debugger, 1);
+		xe_eudebug_debugger_stop_worker(s->debugger);
 		xe_eudebug_debugger_detach(s->debugger);
 	}
 
@@ -1237,6 +1240,7 @@ static void test_race_discovery(int fd, unsigned int flags, int clients)
 	int count = clients * debuggers_per_client;
 	struct xe_eudebug_session *sessions, *s;
 	struct xe_eudebug_client *c;
+	struct timespec t = {};
 	pthread_t *threads;
 	int i, j;
 
@@ -1267,7 +1271,9 @@ static void test_race_discovery(int fd, unsigned int flags, int clients)
 	}
 
 	for (i = 0; i < count; i++) {
-		pthread_join(threads[i], NULL);
+		igt_assert_eq(clock_gettime(CLOCK_REALTIME, &t), 0);
+		t.tv_sec += XE_EUDEBUG_DEFAULT_TIMEOUT_SEC;
+		igt_assert_eq(pthread_timedjoin_np(threads[i], NULL, &t), 0);
 	}
 
 	for (i = count - 1; i > 0; i--) {
@@ -1303,7 +1309,7 @@ static void *attach_dettach_thread(void *data)
 
 		if (random() % 2 == 0) {
 			xe_eudebug_debugger_start_worker(s->debugger);
-			xe_eudebug_debugger_stop_worker(s->debugger, 1);
+			xe_eudebug_debugger_stop_worker(s->debugger);
 		}
 
 		xe_eudebug_debugger_detach(s->debugger);
@@ -1319,6 +1325,7 @@ static void test_empty_discovery(int fd, unsigned int flags, int clients)
 	struct xe_eudebug_session **s;
 	pthread_t *threads;
 	int i, expected = flags & DISCOVERY_CLOSE_CLIENT ? 0 : RESOURCE_COUNT;
+	struct timespec t = {};
 
 	igt_assert(flags & (DISCOVERY_DESTROY_RESOURCES | DISCOVERY_CLOSE_CLIENT));
 
@@ -1334,15 +1341,18 @@ static void test_empty_discovery(int fd, unsigned int flags, int clients)
 		pthread_create(&threads[i], NULL, attach_dettach_thread, s[i]);
 	}
 
-	for (i = 0; i < clients; i++)
-		pthread_join(threads[i], NULL);
+	for (i = 0; i < clients; i++) {
+		igt_assert_eq(clock_gettime(CLOCK_REALTIME, &t), 0);
+		t.tv_sec += XE_EUDEBUG_DEFAULT_TIMEOUT_SEC;
+		igt_assert_eq(pthread_timedjoin_np(threads[i], NULL, &t), 0);
+	}
 
 	for (i = 0; i < clients; i++) {
 		xe_eudebug_client_wait_done(s[i]->client);
 		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
 
 		xe_eudebug_debugger_start_worker(s[i]->debugger);
-		xe_eudebug_debugger_stop_worker(s[i]->debugger, 5);
+		xe_eudebug_debugger_stop_worker(s[i]->debugger);
 		xe_eudebug_debugger_detach(s[i]->debugger);
 
 		igt_assert_eq(s[i]->debugger->event_count, expected);
@@ -2189,7 +2199,7 @@ static void test_basic_ufence(int fd, unsigned int flags)
 	}
 
 	xe_eudebug_client_wait_done(c);
-	xe_eudebug_debugger_stop_worker(d, 1);
+	xe_eudebug_debugger_stop_worker(d);
 
 	xe_eudebug_event_log_print(d->log, true);
 	xe_eudebug_event_log_print(c->log, true);
@@ -2484,7 +2494,7 @@ static void test_vm_bind_clear(int fd, uint32_t flags)
 	xe_eudebug_client_start(s->client);
 
 	xe_eudebug_client_wait_done(s->client);
-	xe_eudebug_debugger_stop_worker(s->debugger, 1);
+	xe_eudebug_debugger_stop_worker(s->debugger);
 
 	igt_assert_eq(priv->bind_count, priv->unbind_count);
 	igt_assert_eq(priv->sum * 2, priv->bind_count);
@@ -2714,7 +2724,7 @@ static void test_vma_ufence(int fd, unsigned int flags)
 	xe_eudebug_client_start(s->client);
 
 	xe_eudebug_client_wait_done(s->client);
-	xe_eudebug_debugger_stop_worker(s->debugger, 1);
+	xe_eudebug_debugger_stop_worker(s->debugger);
 
 	xe_eudebug_event_log_print(s->debugger->log, true);
 	xe_eudebug_event_log_print(s->client->log, true);
@@ -2791,15 +2801,18 @@ static void test_basic_exec_queues_enable(int fd)
 	xe_vm_destroy(fd, vm_non_lr);
 }
 
-igt_main
+int igt_main()
 {
 	bool was_enabled;
 	bool *multigpu_was_enabled;
 	int fd, gpu_count;
 
-	igt_fixture {
+	igt_fixture() {
 		fd = drm_open_driver(DRIVER_XE);
 		was_enabled = xe_eudebug_enable(fd, true);
+
+		igt_install_exit_handler(igt_drm_debug_mask_reset_exit_handler);
+		update_debug_mask_if_ci(DRM_UT_KMS);
 	}
 
 	igt_subtest("sysfs-toggle")
@@ -2824,7 +2837,7 @@ igt_main
 		test_basic_sessions_th(fd, 0, 1, true);
 
 
-	igt_subtest_group {
+	igt_subtest_group() {
 		uint32_t flags[] = {0, TEST_FAULTABLE};
 		const char *suffix[] = {"", "-faultable"};
 
@@ -2915,15 +2928,14 @@ igt_main
 	igt_subtest("discovery-empty-clients")
 		test_empty_discovery(fd, DISCOVERY_DESTROY_RESOURCES, 16);
 
-	igt_fixture {
+	igt_fixture() {
 		xe_eudebug_enable(fd, was_enabled);
 		drm_close_driver(fd);
 	}
 
-	igt_subtest_group {
-		igt_fixture {
+	igt_subtest_group() {
+		igt_fixture() {
 			gpu_count = drm_prepare_filtered_multigpu(DRIVER_XE);
-			igt_require(gpu_count >= 2);
 
 			multigpu_was_enabled = malloc(gpu_count * sizeof(bool));
 			igt_assert(multigpu_was_enabled);
@@ -2935,6 +2947,7 @@ igt_main
 		}
 
 		igt_subtest("multigpu-basic-client") {
+			igt_require(gpu_count >= 2);
 			igt_multi_fork(child, gpu_count) {
 				fd = drm_open_filtered_card(child);
 				igt_assert_f(fd > 0, "cannot open gpu-%d, errno=%d\n",
@@ -2948,6 +2961,7 @@ igt_main
 		}
 
 		igt_subtest("multigpu-basic-client-many") {
+			igt_require(gpu_count >= 2);
 			igt_multi_fork(child, gpu_count) {
 				fd = drm_open_filtered_card(child);
 				igt_assert_f(fd > 0, "cannot open gpu-%d, errno=%d\n",
@@ -2960,7 +2974,7 @@ igt_main
 			igt_waitchildren();
 		}
 
-		igt_fixture {
+		igt_fixture() {
 			for (int i = 0; i < gpu_count; i++) {
 				fd = drm_open_filtered_card(i);
 				xe_eudebug_enable(fd, multigpu_was_enabled[i]);

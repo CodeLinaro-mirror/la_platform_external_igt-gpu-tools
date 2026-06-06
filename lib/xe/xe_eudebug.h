@@ -8,6 +8,7 @@
 #include <xe_drm.h>
 #include <xe_drm_eudebug.h>
 
+#include "igt_core.h"
 #include "igt_list.h"
 
 struct xe_eudebug_event_log {
@@ -44,6 +45,10 @@ struct xe_eudebug_debugger {
 	pthread_t worker_thread;
 	enum xe_eudebug_debugger_worker_state worker_state;
 
+	bool received_sigint;
+	bool handled_sigint;
+	bool received_signal;
+
 	int p_client[2];
 };
 
@@ -66,6 +71,8 @@ struct xe_eudebug_client {
 
 	int timeout_ms;
 
+	bool allow_dead_client;
+
 	pthread_mutex_t lock;
 };
 
@@ -84,11 +91,49 @@ typedef void (*xe_eudebug_trigger_fn)(struct xe_eudebug_debugger *,
 		if (hwe__->engine_class == DRM_XE_ENGINE_CLASS_RENDER || \
 		    hwe__->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
 
-#define xe_eudebug_for_each_event(_e, _log) \
-	for ((_e) = (_e) ? (void *)(uint8_t *)(_e) + (_e)->len : \
-		    (void *)(_log)->log; \
-	    (uint8_t *)(_e) < (_log)->log + (_log)->head; \
-	    (_e) = (void *)(uint8_t *)(_e) + (_e)->len)
+#define MAX_EVENT_SIZE (32 * 1024)
+
+static inline struct drm_xe_eudebug_event *
+next_event(struct drm_xe_eudebug_event *e, struct xe_eudebug_event_log *l)
+{
+	uint8_t *start;
+	uint8_t *end;
+
+	igt_assert(l);
+	igt_assert(l->log);
+	igt_assert(l->max_size);
+	igt_assert(l->head <= l->max_size);
+
+	if (!l->head)
+		return NULL;
+
+	if (!e)
+		return (struct drm_xe_eudebug_event *)l->log;
+
+	start = (uint8_t *)e;
+
+	if (start == l->log + l->head)
+		return NULL;
+
+	igt_assert(start >= l->log);
+	igt_assert(start < l->log + l->head);
+	igt_assert(e->len);
+	igt_assert(e->len <= MAX_EVENT_SIZE);
+
+	end = (uint8_t *)e + e->len;
+
+	if (end == l->log + l->head)
+		return NULL;
+
+	igt_assert(end < l->log + l->head);
+
+	return (struct drm_xe_eudebug_event *)end;
+}
+
+#define xe_eudebug_for_each_event(_e, _log)	\
+    for ((_e) = next_event((_e), (_log)); \
+         (_e); \
+         (_e) = next_event((_e), (_log)))
 
 #define xe_eudebug_assert(d, c)						\
 	do {								\
@@ -130,7 +175,6 @@ typedef void (*xe_eudebug_trigger_fn)(struct xe_eudebug_debugger *,
 #define XE_EUDEBUG_FILTER_ALL				GENMASK(DRM_XE_EUDEBUG_EVENT_PAGEFAULT, 0)
 #define XE_EUDEBUG_EVENT_IS_FILTERED(_e, _f)		((1UL << (_e)) & (_f))
 
-int xe_eudebug_connect(int fd, pid_t pid, uint32_t flags);
 const char *xe_eudebug_event_to_str(struct drm_xe_eudebug_event *e, char *buf, size_t len);
 struct drm_xe_eudebug_event *
 xe_eudebug_event_log_find_seqno(struct xe_eudebug_event_log *l, uint64_t seqno);
@@ -148,8 +192,9 @@ struct xe_eudebug_debugger *
 xe_eudebug_debugger_create(int xe, uint64_t flags, void *data);
 void xe_eudebug_debugger_destroy(struct xe_eudebug_debugger *d);
 int xe_eudebug_debugger_attach(struct xe_eudebug_debugger *d, struct xe_eudebug_client *c);
+int xe_eudebug_debugger_reattach(struct xe_eudebug_debugger *d, pid_t pid);
 void xe_eudebug_debugger_start_worker(struct xe_eudebug_debugger *d);
-void xe_eudebug_debugger_stop_worker(struct xe_eudebug_debugger *d, int timeout_s);
+void xe_eudebug_debugger_stop_worker(struct xe_eudebug_debugger *d);
 void xe_eudebug_debugger_detach(struct xe_eudebug_debugger *d);
 void xe_eudebug_debugger_set_data(struct xe_eudebug_debugger *c, void *ptr);
 void xe_eudebug_debugger_add_trigger(struct xe_eudebug_debugger *d, int type,
@@ -158,6 +203,7 @@ void xe_eudebug_debugger_remove_trigger(struct xe_eudebug_debugger *d, int type,
 				     xe_eudebug_trigger_fn fn);
 void xe_eudebug_debugger_signal_stage(struct xe_eudebug_debugger *d, uint64_t stage);
 void xe_eudebug_debugger_wait_stage(struct xe_eudebug_session *s, uint64_t stage);
+void xe_eudebug_debugger_kill(struct xe_eudebug_debugger *d, int sig);
 
 struct xe_eudebug_client *
 xe_eudebug_client_create(int xe, xe_eudebug_client_work_fn work, uint64_t flags, void *data);

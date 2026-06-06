@@ -174,7 +174,7 @@ struct gpu_process_t {
 	struct vmw_surface *fb_surface;
 	igt_output_t *output;
 	igt_plane_t *primary;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	igt_crc_t reference_tri_crc;
 };
 
@@ -185,7 +185,7 @@ static void cleanup_crtc(struct gpu_process_t *gpu)
 
 	igt_plane_set_fb(gpu->primary, NULL);
 
-	igt_output_set_pipe(output, PIPE_ANY);
+	igt_output_set_crtc(output, NULL);
 	igt_display_commit(display);
 
 	igt_remove_fb(gpu->mdevice.drm_fd, &gpu->fb);
@@ -203,7 +203,8 @@ static void prepare_crtc(struct gpu_process_t *gpu)
 	int ret;
 
 	/* select the pipe we want to use */
-	igt_output_set_pipe(output, gpu->pipe);
+	igt_output_set_crtc(output,
+			    gpu->crtc);
 
 	mode = igt_output_get_mode(output);
 
@@ -229,7 +230,8 @@ static void prepare_crtc_surface(struct gpu_process_t *gpu)
 	int prime_fd;
 
 	/* select the pipe we want to use */
-	igt_output_set_pipe(output, gpu->pipe);
+	igt_output_set_crtc(output,
+			    gpu->crtc);
 
 	mode = igt_output_get_mode(output);
 
@@ -285,20 +287,20 @@ static void draw_triangle_3d(struct gpu_process_t *gpu, uint32_t draw_flags)
 {
 	igt_display_t *display = &gpu->display;
 	igt_output_t *output;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	igt_pipe_crc_t *pipe_crc;
 	igt_crc_t blank_crc, tri_crc;
 	char *blank_crc_str, *tri_crc_str;
 	bool crc_equal;
 
-	for_each_pipe_with_valid_output(display, pipe, output) {
+	for_each_crtc_with_valid_output(display, crtc, output) {
 		int prime_fd;
 
 		gpu->output = output;
-		gpu->pipe = pipe;
+		gpu->crtc = crtc;
 
 		prepare_crtc(gpu);
-		pipe_crc = igt_pipe_crc_new(gpu->mdevice.drm_fd, pipe,
+		pipe_crc = igt_crtc_crc_new(crtc,
 					    IGT_PIPE_CRC_SOURCE_AUTO);
 		igt_pipe_crc_collect_crc(pipe_crc, &blank_crc);
 
@@ -350,7 +352,7 @@ static void draw_dumb_buffer(struct gpu_process_t *gpu)
 {
 	igt_display_t *display = &gpu->display;
 	igt_output_t *output;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	igt_pipe_crc_t *pipe_crc;
 	igt_crc_t blank_crc, red_crc, blue_crc, tri_crc, red2_crc;
 	char *blank_crc_str, *red_crc_str, *red2_crc_str, *blue_crc_str,
@@ -360,12 +362,12 @@ static void draw_dumb_buffer(struct gpu_process_t *gpu)
 	struct vmw_default_objects objects = { 0 };
 	int32_t cid = vmw_ioctl_context_create(gpu->mdevice.drm_fd);
 
-	for_each_pipe_with_valid_output(display, pipe, output) {
+	for_each_crtc_with_valid_output(display, crtc, output) {
 		gpu->output = output;
-		gpu->pipe = pipe;
+		gpu->crtc = crtc;
 
 		prepare_crtc_surface(gpu);
-		pipe_crc = igt_pipe_crc_new(gpu->mdevice.drm_fd, pipe,
+		pipe_crc = igt_crtc_crc_new(crtc,
 					    IGT_PIPE_CRC_SOURCE_AUTO);
 		igt_pipe_crc_collect_crc(pipe_crc, &blank_crc);
 
@@ -503,12 +505,12 @@ static void test_vgem(struct gpu_process_t *gpu, int vgem_fd)
 	gem_close(gpu->mdevice.drm_fd, vmw_buffer_handle);
 }
 
-igt_main
+int igt_main()
 {
 	struct gpu_process_t gpu = { 0 };
 	int second_fd_vgem = -1;
 
-	igt_fixture {
+	igt_fixture() {
 		vmw_svga_device_init(&gpu.mdevice, vmw_svga_device_node_master);
 		vmw_svga_device_init(&gpu.rdevice, vmw_svga_device_node_render);
 		igt_require(gpu.mdevice.drm_fd != -1);
@@ -557,8 +559,8 @@ igt_main
 	}
 
 	igt_describe("VGEM subtests");
-	igt_subtest_group {
-		igt_fixture {
+	igt_subtest_group() {
+		igt_fixture() {
 			second_fd_vgem =
 				__drm_open_driver_another(1, DRIVER_VGEM);
 			igt_require(second_fd_vgem >= 0);
@@ -570,12 +572,12 @@ igt_main
 			test_vgem(&gpu, second_fd_vgem);
 		}
 
-		igt_fixture {
+		igt_fixture() {
 			drm_close_driver(second_fd_vgem);
 		}
 	}
 
-	igt_fixture {
+	igt_fixture() {
 		vmw_ioctl_context_destroy(gpu.rdevice.drm_fd, gpu.cid);
 		igt_display_fini(&gpu.display);
 		vmw_svga_device_fini(&gpu.rdevice);

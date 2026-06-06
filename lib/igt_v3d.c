@@ -114,6 +114,18 @@ igt_v3d_get_param(int fd, enum drm_v3d_param param)
 	return get.value;
 }
 
+uint32_t
+igt_v3d_get_version(int fd)
+{
+	uint32_t ident0 = igt_v3d_get_param(fd, DRM_V3D_PARAM_V3D_CORE0_IDENT0);
+	uint32_t ident1 = igt_v3d_get_param(fd, DRM_V3D_PARAM_V3D_CORE0_IDENT1);
+
+	uint32_t major = (ident0 >> 24) & 0xff;
+	uint32_t minor = (ident1 >> 0) & 0xf;
+
+	return major * 10 + minor;
+}
+
 void *
 igt_v3d_mmap_bo(int fd, uint32_t handle, uint32_t size, unsigned prot)
 {
@@ -163,17 +175,19 @@ uint32_t igt_v3d_perfmon_create(int fd, uint32_t ncounters, uint8_t *counters)
 	return create.id;
 }
 
-void igt_v3d_perfmon_get_values(int fd, uint32_t id)
+void igt_v3d_perfmon_get_values(int fd, uint32_t id, uint64_t *values)
 {
-	uint64_t *values = calloc(DRM_V3D_MAX_PERF_COUNTERS, sizeof(*values));
+	uint64_t *allocated_values = values ?:
+				     calloc(DRM_V3D_MAX_PERF_COUNTERS, sizeof(*allocated_values));
 	struct drm_v3d_perfmon_get_values get = {
 		.id = id,
-		.values_ptr = to_user_pointer(values)
+		.values_ptr = to_user_pointer(allocated_values),
 	};
 
 	do_ioctl(fd, DRM_IOCTL_V3D_PERFMON_GET_VALUES, &get);
 
-	free(values);
+	if (!values)
+		free(allocated_values);
 }
 
 void igt_v3d_perfmon_destroy(int fd, uint32_t id)

@@ -25,7 +25,8 @@
 #define MI_LRI_CS_MMIO				(1 << 19)
 #define MI_LRR_DST_CS_MMIO			(1 << 19)
 #define MI_LRR_SRC_CS_MMIO			(1 << 18)
-#define CTX_TIMESTAMP 0x3a8
+#define CTX_TIMESTAMP		0x3a8
+#define QUEUE_TIMESTAMP		0x4c0
 #define CS_GPR(x) (0x600 + 8 * (x))
 
 enum { START_TS, NOW_TS };
@@ -54,9 +55,11 @@ void xe_spin_init(struct xe_spin *spin, struct xe_spin_opts *opts)
 	uint64_t pad_addr = opts->addr + offsetof(struct xe_spin, pad);
 	uint64_t timestamp_addr = opts->addr + offsetof(struct xe_spin, timestamp);
 	int b = 0;
+	uint32_t devid;
 
 	spin->start = 0;
 	spin->end = 0xffffffff;
+	spin->wait_cond = 0;
 	spin->ticks_delta = 0;
 
 	if (opts->ctx_ticks) {
@@ -65,23 +68,23 @@ void xe_spin_init(struct xe_spin *spin, struct xe_spin_opts *opts)
 		spin->batch[b++] = CS_GPR(START_TS) + 4;
 		spin->batch[b++] = 0;
 		spin->batch[b++] = MI_LOAD_REGISTER_REG | MI_LRR_DST_CS_MMIO | MI_LRR_SRC_CS_MMIO;
-		spin->batch[b++] = CTX_TIMESTAMP;
+		spin->batch[b++] = opts->use_queue_timestamp ? QUEUE_TIMESTAMP : CTX_TIMESTAMP;
 		spin->batch[b++] = CS_GPR(START_TS);
 	}
-
-	loop_addr = opts->addr + b * sizeof(uint32_t);
 
 	spin->batch[b++] = MI_STORE_DWORD_IMM_GEN4;
 	spin->batch[b++] = start_addr;
 	spin->batch[b++] = start_addr >> 32;
 	spin->batch[b++] = 0xc0ffee;
 
+	loop_addr = opts->addr + b * sizeof(uint32_t);
+
 	if (opts->preempt)
 		spin->batch[b++] = MI_ARB_CHECK;
 
 	if (opts->write_timestamp) {
 		spin->batch[b++] = MI_LOAD_REGISTER_REG | MI_LRR_DST_CS_MMIO | MI_LRR_SRC_CS_MMIO;
-		spin->batch[b++] = CTX_TIMESTAMP;
+		spin->batch[b++] = opts->use_queue_timestamp ? QUEUE_TIMESTAMP : CTX_TIMESTAMP;
 		spin->batch[b++] = CS_GPR(NOW_TS);
 
 		spin->batch[b++] = MI_STORE_REGISTER_MEM_GEN8 | MI_SRM_CS_MMIO;
@@ -95,7 +98,7 @@ void xe_spin_init(struct xe_spin *spin, struct xe_spin_opts *opts)
 		spin->batch[b++] = CS_GPR(NOW_TS) + 4;
 		spin->batch[b++] = 0;
 		spin->batch[b++] = MI_LOAD_REGISTER_REG | MI_LRR_DST_CS_MMIO | MI_LRR_SRC_CS_MMIO;
-		spin->batch[b++] = CTX_TIMESTAMP;
+		spin->batch[b++] = opts->use_queue_timestamp ? QUEUE_TIMESTAMP : CTX_TIMESTAMP;
 		spin->batch[b++] = CS_GPR(NOW_TS);
 
 		/* delta = now - start; inverted to match COND_BBE */
@@ -163,8 +166,33 @@ void xe_spin_init(struct xe_spin *spin, struct xe_spin_opts *opts)
 		spin->batch[b++] = opts->mem_copy->src_offset << 32;
 		spin->batch[b++] = opts->mem_copy->dst_offset;
 		spin->batch[b++] = opts->mem_copy->dst_offset << 32;
-		spin->batch[b++] = opts->mem_copy->src->mocs_index << XE2_MEM_COPY_MOCS_SHIFT |
-				   opts->mem_copy->dst->mocs_index;
+
+		devid = intel_get_drm_devid(opts->mem_copy->fd);
+		if (intel_graphics_ver(devid) >= IP_VER(20, 0))
+			spin->batch[b++] = opts->mem_copy->src->mocs_index << XE2_MEM_COPY_SRC_MOCS_SHIFT |
+					   opts->mem_copy->dst->mocs_index << XE2_MEM_COPY_DST_MOCS_SHIFT;
+		else
+			spin->batch[b++] = opts->mem_copy->src->mocs_index << GEN12_MEM_COPY_MOCS_SHIFT |
+					   opts->mem_copy->dst->mocs_index;
+	}
+
+	/*
+	 * Insert a MI_SEMAPHORE_WAIT_CMD instruction with condition controlled
+	 * by the user which acts as a queue switch point in multi queue mode.
+	 */
+	if (opts->multi_queue_switch || opts->multi_queue_switch_on_wait) {
+		uint64_t wait_addr = opts->addr + offsetof(struct xe_spin, wait_cond);
+		uint32_t sema_cmd = MI_SEMAPHORE_WAIT_CMD | MI_SEMAPHORE_POLL |
+				    MI_SEMAPHORE_SAD_EQ_SDD | 3;
+
+		if (opts->multi_queue_switch_on_wait)
+			sema_cmd |= MI_SEMAPHORE_QUEUE_SWITCH_MODE;
+
+		spin->batch[b++] = sema_cmd;
+		spin->batch[b++] = 0;
+		spin->batch[b++] = wait_addr;
+		spin->batch[b++] = wait_addr >> 32;
+		spin->batch[b++] = 0;
 	}
 
 	spin->batch[b++] = MI_COND_BATCH_BUFFER_END | MI_DO_COMPARE | 2;
@@ -177,6 +205,35 @@ void xe_spin_init(struct xe_spin *spin, struct xe_spin_opts *opts)
 	spin->batch[b++] = loop_addr >> 32;
 
 	igt_assert(b <= ARRAY_SIZE(spin->batch));
+}
+
+/**
+ * xe_spin_reset:
+ * @fd: xe device file descriptor
+ * @spin: spin state from xe_spin_new()
+ *
+ * Reset the state of spin, allowing its reuse.
+ */
+void xe_spin_reset(int fd, igt_spin_t *spin)
+{
+	struct drm_xe_sync sync = {
+		.type = DRM_XE_SYNC_TYPE_SYNCOBJ,
+		.flags = DRM_XE_SYNC_FLAG_SIGNAL,
+		.handle = spin->syncobj,
+	};
+	struct drm_xe_exec exec = {
+		.num_batch_buffer = 1,
+		.num_syncs = 1,
+		.syncs = to_user_pointer(&sync),
+		.exec_queue_id = spin->engine,
+		.address = spin->address,
+	};
+
+	xe_spin_init_opts((struct xe_spin *)spin->xe_spin,
+			  .addr = spin->address,
+			  .preempt = !(spin->opts.flags & IGT_SPIN_NO_PREEMPTION));
+	igt_assert_eq(igt_ioctl(fd, DRM_IOCTL_XE_EXEC, &exec), 0);
+	xe_spin_wait_started((struct xe_spin *)spin->xe_spin);
 }
 
 /**
@@ -205,6 +262,28 @@ void xe_spin_wait_started(struct xe_spin *spin)
 void xe_spin_end(struct xe_spin *spin)
 {
 	WRITE_ONCE(spin->end, 0);
+}
+
+/**
+ * xe_spin_preempt_wait:
+ * @spin: pointer to spinner mapped bo
+ *
+ * Make the spinner wait on the preemption semaphore.
+ */
+void xe_spin_preempt_wait(struct xe_spin *spin)
+{
+	WRITE_ONCE(spin->wait_cond, 1);
+}
+
+/**
+ * xe_spin_preempt_nowait:
+ * @spin: pointer to spinner mapped bo
+ *
+ * Make the spinner do not wait on the preemption semaphore.
+ */
+void xe_spin_preempt_nowait(struct xe_spin *spin)
+{
+	WRITE_ONCE(spin->wait_cond, 0);
 }
 
 /**
@@ -274,7 +353,19 @@ xe_spin_create(int fd, const struct igt_spin_factory *opt)
 	return spin;
 }
 
-static void xe_spin_sync_wait(int fd, struct igt_spin *spin)
+/**
+ * xe_spin_sync_wait - Wait for a GPU spin workload to complete
+ * @fd: File descriptor for the DRM device
+ * @spin: Pointer to an igt_spin structure representing the spin workload
+ *
+ * This function blocks until the GPU spin operation associated with the
+ * given `igt_spin` object has finished, ensuring that the function does
+ * not return until the workload completes.
+ * If the wait fails, `igt_assert()` will trigger an assertion failure.
+ *
+ * This function does not return a value. It aborts on failure.
+ */
+void xe_spin_sync_wait(int fd, struct igt_spin *spin)
 {
 	igt_assert(syncobj_wait(fd, &spin->syncobj, 1, INT64_MAX, 0, NULL));
 }

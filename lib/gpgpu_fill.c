@@ -26,13 +26,14 @@
  */
 
 #include <i915_drm.h>
-
+#include <ioctl_wrappers.h>
 #include "intel_reg.h"
 #include "drmtest.h"
 
 #include "gpgpu_fill.h"
 #include "gpgpu_shader.h"
 #include "gpu_cmds.h"
+#include "xe/xe_util.h"
 
 /* lib/i915/shaders/gpgpu/gpgpu_fill.gxa */
 static const uint32_t gen7_gpgpu_kernel[][4] = {
@@ -285,49 +286,122 @@ static struct gpgpu_shader *__xehp_gpgpu_kernel(int i915)
 {
 	struct gpgpu_shader *kernel = gpgpu_shader_create(i915);
 
-	emit_iga64_code(kernel, gpgpu_fill, "					\n\
-// fill up r1 with target colour						\n\
-mov (4|M0)		r1.0<1>:ub	r1.0<0;1,0>:ub				\n\
-// prepare block x offset (Thread Group Id X * 16)				\n\
-shl (1|M0)		r2.0<1>:ud	r0.1<0;1,0>:ud	0x4:ud			\n\
-// prepare block y offset (Thread Group Id Y)					\n\
-mov (1|M0)		r2.1<1>:ud	r0.6<0;1,0>:ud				\n\
-// zero message header payload							\n\
-mov (8|M0)		r4.0<1>:ud	0x0:ud					\n\
-// fill up message payload with target colour					\n\
-mov (16|M0)		r5.0<1>:ud	r1.0<0;1,0>:ud				\n\
-#if GEN_VER < 2000								\n\
-// load block offsets into message header payload				\n\
-mov (2|M0)		r4.0<1>:ud	r2.0<2;2,1>:ud				\n\
-// load block width								\n\
-mov (1|M0)		r4.2<1>:ud	0xF:ud					\n\
-// load FFTID from R0 header							\n\
-mov (1|M0)		r4.4<1>:ud	r0.5<0;1,0>:ud				\n\
-// Media block write to bti[0] surface						\n\
-// Message Descriptor								\n\
-//	0x40A8000:								\n\
-//	[28:25]		Mlen: 2							\n\
-//	[24:20]		Rlen: 0							\n\
-//	[19]		Header: 1 (included)					\n\
-//	[18:14]		MessageType: 0xA (media block write)			\n\
-//	[7:0]		BTI: 0							\n\
-send.dc1 (16|M0)	null	r4	src1_null	0x0	0x40A8000	\n\
-#else										\n\
-// load block offsets into message header payload				\n\
-mov (2|M0)		r4.5<1>:ud	r2.0<2;2,1>:ud				\n\
-// load block width								\n\
-mov (1|M0)		 r4.14<1>:w	0xF:w					\n\
-// Typed 2D block store to bti[0] surface					\n\
-// Message Descriptor								\n\
-//	0x6400007:								\n\
-//	[30:29]		AddrType: 3 (BTI)					\n\
-//	[28:25]		Mlen: 2							\n\
-//	[24:20]		Rlen: 0							\n\
-//	[19:17]		Caching: 0  (use state settings for both L1 and L3)	\n\
-//	[5:0]		Opcode: 0x07  (store_block2d)				\n\
-send.tgm (16|M0)	null	r4	null	0x0	0x64000007		\n\
-#endif										\n\
-	");
+	emit_iga64_code(kernel, gpgpu_fill, R"(
+// fill up r1 with target colour
+mov (4|M0)		r1.0<1>:ub	r1.0<0;1,0>:ub
+// prepare block x offset (Thread Group Id X * 16)
+shl (1|M0)		r2.0<1>:ud	r0.1<0;1,0>:ud	0x4:ud
+// prepare block y offset (Thread Group Id Y)
+mov (1|M0)		r2.1<1>:ud	r0.6<0;1,0>:ud
+// zero message header payload
+mov (8|M0)		r4.0<1>:ud	0x0:ud
+// fill up message payload with target colour
+mov (16|M0)		r5.0<1>:ud	r1.0<0;1,0>:ud
+#if GEN_VER < 2000
+// load block offsets into message header payload
+mov (2|M0)		r4.0<1>:ud	r2.0<2;2,1>:ud
+// load block width
+mov (1|M0)		r4.2<1>:ud	0xF:ud
+// load FFTID from R0 header
+mov (1|M0)		r4.4<1>:ud	r0.5<0;1,0>:ud
+// Media block write to bti[0] surface
+// Message Descriptor
+//	0x40A8000:
+//	[28:25]		Mlen: 2
+//	[24:20]		Rlen: 0
+//	[19]		Header: 1 (included)
+//	[18:14]		MessageType: 0xA (media block write)
+//	[7:0]		BTI: 0
+send.dc1 (16|M0)	null	r4	src1_null	0x0	0x40A8000
+#else
+// load block offsets into message header payload
+mov (2|M0)		r4.5<1>:ud	r2.0<2;2,1>:ud
+// load block width
+mov (1|M0)		 r4.14<1>:w	0xF:w
+// Typed 2D block store to bti[0] surface
+// Message Descriptor
+//	0x6400007:
+//	[30:29]		AddrType: 3 (BTI)
+//	[28:25]		Mlen: 2
+//	[24:20]		Rlen: 0
+//	[19:17]		Caching: 0  (use state settings for both L1 and L3)
+//	[5:0]		Opcode: 0x07  (store_block2d)
+send.tgm (16|M0)	null	r4	null	0x0	0x64000007
+#endif
+	)");
+	gpgpu_shader__eot(kernel);
+	return kernel;
+}
+
+static struct gpgpu_shader *__xe3p_gpgpu_kernel(int xe)
+{
+	struct gpgpu_shader *kernel = gpgpu_shader_create(xe);
+
+	emit_iga64_code(kernel, xe3p_gpgpu_fill, R"(
+#define RX		r0.1
+#define RY		r0.6
+#define COLOR		r1.0
+#define SURFWIDTH	r1.1
+#define SURFHEIGHT	r1.2
+#define WIDTH		r1.3
+#define HEIGHT		r1.4
+#define XPOS		r1.5
+#define YPOS		r1.6
+#define ADDR_BO_LOW	r1.7
+#define ADDR_BO_HIGH	r1.8
+#define OFFSET		r3.0
+#define XOFFSET		r3.1
+#define YOFFSET		r3.2
+#define XEND		r3.3
+#define XCURRENT	r3.4
+#define TMP		r3.7
+#define ADDR_LO		r4.0
+#if GEN_VER >= 3500
+(W)	add (1)		XEND<1>:ud	XPOS:ud		WIDTH:ud
+(W)	mov (1)		OFFSET<1>:ud	0x0:ud
+
+(W)	shl (1)		XOFFSET<1>:ud	RX:ud		0x4:ud
+(W)	add (1)		XOFFSET<1>:ud	XOFFSET:ud	XPOS:ud
+(W)	mov (1)		XCURRENT<1>:ud	XOFFSET:ud
+
+(W)	add (1)		TMP<1>:ud	RY:ud		YPOS:ud
+(W)	mul (1)		YOFFSET<1>:ud	TMP:ud		SURFWIDTH:ud
+(W)	add (1)		OFFSET<1>:ud	XOFFSET:ud	YOFFSET:ud
+
+// Set base address with scalar register
+(W)	add (1)		ADDR_LO<1>:ud	OFFSET:ud	ADDR_BO_LOW:ud
+(W)	mov (1)		s0.0<1>:ud	ADDR_LO:ud
+(W)	mov (1)		s0.1<1>:ud	ADDR_BO_HIGH:ud
+
+// color
+(W)	mov (4)		r20.0<1>:ub		COLOR:ub
+
+// A64 offset
+(W)	mov (8)		r30.0<1>:uq		0x0:uq
+
+//dword: 0
+(W)	cmp (1)		(lt)f0.0 null:ud        XCURRENT:ud	XEND:ud
+(W&f0.0)sendg.ugm (1)	null	r30:1	r20:1	s0.0	0x29404
+//dword: 1
+(W)	add (1)		XCURRENT<1>:ud		XCURRENT:ud	4:ud
+(W)	add (1)		ADDR_LO<1>:ud		ADDR_LO:ud	0x4:ud
+(W)	mov (1)		s0.0<1>:ud		ADDR_LO:ud
+(W)	cmp (1)		(lt)f0.0 null:ud        XCURRENT:ud	XEND:ud
+(W&f0.0)sendg.ugm (1)	null	r30:1	r20:1	s0.0	0x29404
+//dword: 2
+(W)	add (1)		XCURRENT<1>:ud		XCURRENT:ud	4:ud
+(W)	add (1)		ADDR_LO<1>:ud		ADDR_LO:ud	0x4:ud
+(W)	mov (1)		s0.0<1>:ud		ADDR_LO:ud
+(W)	cmp (1)		(lt)f0.0 null:ud        XCURRENT:ud	XEND:ud
+(W&f0.0)sendg.ugm (1)	null	r30:1	r20:1	s0.0	0x29404
+//dword: 3
+(W)	add (1)		XCURRENT<1>:ud		XCURRENT:ud	4:ud
+(W)	add (1)		ADDR_LO<1>:ud		ADDR_LO:ud	0x4:ud
+(W)	mov (1)		s0.0<1>:ud		ADDR_LO:ud
+(W)	cmp (1)		(lt)f0.0 null:ud        XCURRENT:ud	XEND:ud
+(W&f0.0)sendg.ugm (1)	null	r30:1	r20:1	s0.0	0x29404
+#endif
+)");
 
 	gpgpu_shader__eot(kernel);
 	return kernel;
@@ -372,6 +446,47 @@ void xehp_gpgpu_fillfunc(int i915,
 
 	intel_bb_destroy(ibb);
 }
+
+void xe3p_gpgpu_fillfunc(int fd,
+			 struct intel_buf *buf,
+			 unsigned int x, unsigned int y,
+			 unsigned int width, unsigned int height,
+			 uint8_t color)
+{
+	struct intel_bb *ibb;
+	struct gpgpu_shader *kernel;
+	struct xe3p_interface_descriptor_data idd;
+
+	ibb = intel_bb_create(fd, PAGE_SIZE);
+	intel_bb_add_intel_buf(ibb, buf, true);
+
+	intel_bb_ptr_set(ibb, BATCH_STATE_SPLIT);
+
+	kernel = __xe3p_gpgpu_kernel(fd);
+	xe3p_fill_interface_descriptor(ibb, buf, kernel->instr,
+				       kernel->size * 4, &idd);
+	gpgpu_shader_destroy(kernel);
+
+	intel_bb_ptr_set(ibb, 0);
+
+	/* GPGPU pipeline */
+	intel_bb_out(ibb, GEN7_PIPELINE_SELECT | GEN9_PIPELINE_SELECTION_MASK |
+		  PIPELINE_SELECT_GPGPU);
+	xe3p_emit_state_base_address(ibb);
+	xehp_emit_state_compute_mode(ibb, false);
+	xe3p_emit_fill_compute_walk2(ibb, buf->width * buf->bpp / 8, buf->height,
+				     xe_canonical_va(fd, buf->addr.offset),
+				     x, y, width, height, &idd, color);
+
+	intel_bb_out(ibb, MI_BATCH_BUFFER_END);
+	intel_bb_ptr_align(ibb, 32);
+
+	intel_bb_exec(ibb, intel_bb_offset(ibb),
+		      I915_EXEC_RENDER | I915_EXEC_NO_RELOC, true);
+
+	intel_bb_destroy(ibb);
+}
+
 
 void gen9_gpgpu_fillfunc(int i915,
 			 struct intel_buf *buf,

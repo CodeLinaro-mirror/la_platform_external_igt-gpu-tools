@@ -8,6 +8,8 @@
 #define AMD_IP_BLOCKS_H
 
 #include <amdgpu_drm.h>
+#include <amdgpu.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -18,6 +20,10 @@
 
 #include "amd_registers.h"
 #include "amd_family.h"
+
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
 
 #define MAX_CARDS_SUPPORTED 4
 
@@ -31,6 +37,95 @@
 #define   S_3F3_INHERIT_VMID_MQD_GFX(x)        (((unsigned int)(x)&0x1) << 22)/* userqueue only */
 #define   S_3F3_VALID_COMPUTE(x)		(((unsigned int)(x)&0x1) << 23)/* userqueue only */
 #define   S_3F3_INHERIT_VMID_MQD_COMPUTE(x)	(((unsigned int)(x)&0x1) << 30)/* userqueue only */
+
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096
+#endif
+
+/*
+* USERMODE_QUEUE_SIZE
+* USERMODE_QUEUE_SIZE_DW
+* USERMODE_QUEUE_SIZE_DW_MASK
+* --------------------------------------------------------------
+* USERMODE_QUEUE_SIZE        : Total size of the usermode command queue (1 MB).
+* USERMODE_QUEUE_SIZE_DW     : Same size expressed in DWORDs (size / 4).
+* USERMODE_QUEUE_SIZE_DW_MASK: Bitmask used for fast ring wrap-around.
+*
+* The ring size is a power of two, so the mask (DW_size - 1) enables:
+*
+*      index % queue_size  →  index & USERMODE_QUEUE_SIZE_DW_MASK
+*
+* This provides fast modulo arithmetic and prevents buffer overruns.
+*/
+#define USERMODE_QUEUE_SIZE		(PAGE_SIZE * 256)   //In bytes with total size as 1 Mbyte
+#define ALIGNMENT			4096
+#define DOORBELL_INDEX			4
+#define USERMODE_QUEUE_SIZE_DW		(USERMODE_QUEUE_SIZE >> 2)
+#define USERMODE_QUEUE_SIZE_DW_MASK	(USERMODE_QUEUE_SIZE_DW - 1)
+
+/*
+* amdgpu_pkt_begin()
+* ---------------------------------------------------------------
+* Begins building a packet in the usermode queue.
+* - __num_dw_written tracks DWORDs written in the current packet.
+* - __ring_start is the starting write pointer for this packet,
+*   wrapped by the ring mask to ensure it is within bounds.
+*/
+#define amdgpu_pkt_begin() uint32_t __num_dw_written = 0; \
+	uint32_t __ring_start = *ring_context->wptr_cpu & USERMODE_QUEUE_SIZE_DW_MASK;
+
+/*
+* amdgpu_sdma_pkt_begin()
+* ---------------------------------------------------------------
+* Same as amdgpu_pkt_begin, but SDMA rings use a byte-based wptr.
+* - Convert byte-based wptr → DWORD index (>> 2)
+* - Wrap with mask to stay within the ring
+* - __ring_start holds DWORD index of the write pointer
+*/
+#define amdgpu_sdma_pkt_begin() \
+    uint32_t __num_dw_written = 0, __ring_start = 0; \
+    if (ring_context->wptr_cpu) \
+        *ring_context->wptr_cpu = (*ring_context->wptr_cpu & USERMODE_QUEUE_SIZE_DW_MASK) >> 2; \
+    __ring_start = *ring_context->wptr_cpu;
+
+/*
+* amdgpu_pkt_add_dw(value)
+* ---------------------------------------------------------------
+* Writes a single DWORD into the queue at:
+*
+*    queue_cpu[(ring_start + num_dw_written) & mask]
+*
+* Masking handles ring wrap-around. Increments __num_dw_written.
+*/
+#define amdgpu_pkt_add_dw(value) do { \
+	*(ring_context->queue_cpu + \
+	((__ring_start + __num_dw_written) & USERMODE_QUEUE_SIZE_DW_MASK)) \
+	= value; \
+	__num_dw_written++;\
+} while (0)
+
+/*
+* amdgpu_pkt_end()
+* ---------------------------------------------------------------
+* Finalizes the packet:
+* - Advances the write pointer by the number of DWORDs written.
+* - Wrap-around handled by mask.
+*
+* The wptr remains in DWORD units (unlike SDMA).
+*/
+#define amdgpu_pkt_end() \
+	*ring_context->wptr_cpu = (*ring_context->wptr_cpu + __num_dw_written) & USERMODE_QUEUE_SIZE_DW_MASK
+
+/*
+* amdgpu_sdma_pkt_end()
+* ---------------------------------------------------------------
+* Finalizes SDMA packet:
+* - Advance DWORD wptr
+* - Wrap with mask
+* - Convert back to a byte offset (<< 2) because SDMA uses byte-based wptrs.
+*/
+#define amdgpu_sdma_pkt_end() \
+	*ring_context->wptr_cpu = (((*ring_context->wptr_cpu + __num_dw_written ) & USERMODE_QUEUE_SIZE_DW_MASK) << 2)
 
 enum amd_ip_block_type {
 	AMD_IP_GFX = 0,
@@ -51,6 +146,7 @@ enum  cmd_error_type {
 	CMD_STREAM_EXEC_SUCCESS,
 	CMD_STREAM_EXEC_INVALID_OPCODE,
 	CMD_STREAM_EXEC_INVALID_PACKET_LENGTH,
+	CMD_STREAM_EXEC_INVALID_PACKET_LENGTH_OVERSIZE,
 	CMD_STREAM_EXEC_INVALID_PACKET_EOP_QUEUE,
 	CMD_STREAM_TRANS_BAD_REG_ADDRESS,
 	CMD_STREAM_TRANS_BAD_MEM_ADDRESS,
@@ -99,6 +195,12 @@ struct amdgpu_userq_bo {
 	void *ptr;
 };
 
+/* Submission modes for user queues */
+enum uq_submission_mode {
+	UQ_SUBMIT_NORMAL,        /* Full synchronization */
+	UQ_SUBMIT_NO_SYNC,       /* Skip sync for error injection */
+};
+
 #define for_each_test(t, T) for(typeof(*T) *t = T; t->name; t++)
 
 /* set during execution */
@@ -107,14 +209,71 @@ struct amdgpu_cs_err_codes {
 	int err_code_wait_for_fence;
 };
 
+/* aux struct to hold parameters for userqueue fence */
+struct amdgpu_userq_params {
+	uint64_t num_fences;
+	struct drm_amdgpu_userq_fence_info *fence_info;
+	uint64_t job_start_write_data_va_addr;
+	uint64_t job_start_write_data_val;
+};
+
+/**
+ * struct amdgpu_dma_limits - hardware transfer limits per IP block
+ *
+ * All sizes are in BYTES.  Packet builders convert internally
+ * (e.g. /4 for DWORD counts in SDMA inline data or GFX PACKET3).
+ *
+ * Queried once with amdgpu_dma_limits_query(), then passed to helpers.
+ */
+struct amdgpu_dma_limits {
+	uint64_t sdma_max_bytes;        /* max SDMA write/fill/copy per packet */
+	uint64_t gfx_max_bytes;         /* max GFX CP_DMA fill/copy per packet */
+	uint64_t compute_max_bytes;     /* max Compute CP_DMA per packet */
+
+	/* safe small sizes for quick smoke tests (bytes) */
+	uint64_t sdma_default_bytes;
+	uint64_t gfx_default_bytes;
+	uint64_t compute_default_bytes;
+};
+
+/**
+ * amdgpu_dma_max_bytes - return HW max transfer size for an IP type
+ */
+static inline uint64_t
+amdgpu_dma_max_bytes(const struct amdgpu_dma_limits *lim,
+		     unsigned int ip_type)
+{
+	switch (ip_type) {
+	case AMDGPU_HW_IP_DMA:     return lim->sdma_max_bytes;
+	case AMDGPU_HW_IP_GFX:     return lim->gfx_max_bytes;
+	case AMDGPU_HW_IP_COMPUTE: return lim->compute_max_bytes;
+	default:                    return lim->sdma_default_bytes;
+	}
+}
+
+/**
+ * amdgpu_dma_default_bytes - return safe small test size for an IP type
+ */
+static inline uint64_t
+amdgpu_dma_default_bytes(const struct amdgpu_dma_limits *lim,
+			 unsigned int ip_type)
+{
+	switch (ip_type) {
+	case AMDGPU_HW_IP_DMA:     return lim->sdma_default_bytes;
+	case AMDGPU_HW_IP_GFX:     return lim->gfx_default_bytes;
+	case AMDGPU_HW_IP_COMPUTE: return lim->compute_default_bytes;
+	default:                    return lim->sdma_default_bytes;
+	}
+}
+
 /* aux struct to hold misc parameters for convenience to maintain */
 struct amdgpu_ring_context {
 
 	int ring_id; /* ring_id from amdgpu_query_hw_ip_info */
 	int res_cnt; /* num of bo in amdgpu_bo_handle resources[2] */
 
-	uint32_t write_length;  /* length of data */
-	uint32_t write_length2; /* length of data for second packet */
+	uint64_t write_length;  /* transfer size in bytes */
+	uint64_t write_length2; /* transfer size in bytes, second packet */
 	uint32_t *pm4;		/* data of the packet */
 	uint32_t pm4_size;	/* max allocated packet size */
 	bool secure;		/* secure or not */
@@ -166,8 +325,9 @@ struct amdgpu_ring_context {
 	struct  amdgpu_userq_bo eop;
 
 	uint32_t *queue_cpu;
-	uint64_t *wptr_cpu;
-	uint64_t *doorbell_cpu;
+	volatile uint64_t *wptr_cpu;
+	volatile uint64_t *rptr_cpu;
+	volatile uint64_t *doorbell_cpu;
 
 	uint32_t db_handle;
 	uint32_t queue_id;
@@ -176,10 +336,14 @@ struct amdgpu_ring_context {
 	uint64_t point;
 	bool user_queue;
 	uint64_t time_out;
+	enum uq_submission_mode submit_mode;
+	uint32_t max_num_fences_fwm;
+	struct amdgpu_userq_params *userq_params;
 
 	struct drm_amdgpu_info_uq_fw_areas info;
 };
 
+struct amdgpu_cmd_base;
 
 struct amdgpu_ip_funcs {
 	uint32_t	family_id;
@@ -200,6 +364,61 @@ struct amdgpu_ip_funcs {
 	int (*compare_pattern)(const struct amdgpu_ip_funcs *func, const struct amdgpu_ring_context *context, int div);
 	int (*get_reg_offset)(enum general_reg reg);
 	int (*wait_reg_mem)(const struct amdgpu_ip_funcs *func, const struct amdgpu_ring_context *context, uint32_t *pm4_dw);
+
+	/* userq functions */
+	void (*userq_create)(amdgpu_device_handle device_handle, struct amdgpu_ring_context *ctxt, unsigned int type);
+	int (*userq_submit)(amdgpu_device_handle device, struct amdgpu_ring_context *ring_context, unsigned int ip_type, uint64_t mc_address);
+	void (*userq_destroy)(amdgpu_device_handle device_handle, struct amdgpu_ring_context *ctxt, unsigned int type);
+
+	/* program minimal compute pipeline for a raw PM4 launch */
+	void (*gfx_program_compute)(
+		const struct amdgpu_ip_funcs *funcs,
+		struct amdgpu_cmd_base *base,
+		uint64_t code_addr,
+		uint64_t user_data0_addr,
+		uint32_t rsrc1_dw,
+		uint32_t rsrc2_or_tmp,
+		uint32_t thr_x, uint32_t thr_y, uint32_t thr_z
+	);
+
+	/* launch a direct dispatch (grid + family flags) */
+	void (*gfx_dispatch_direct)(
+		const struct amdgpu_ip_funcs *funcs,
+		struct amdgpu_cmd_base *base,
+		uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+		uint32_t flags
+	);
+
+	/* WRITE_DATA with WR_CONFIRM (or family equivalent) */
+	void (*gfx_write_confirm)(
+		const struct amdgpu_ip_funcs *funcs,
+		struct amdgpu_cmd_base *base,
+		uint64_t dst_addr, uint32_t value
+	);
+
+	/* Emit 'count' PACKET3 NOPs on the GFX ring. */
+	void (*gfx_emit_nops)(
+		struct amdgpu_cmd_base *base,
+		uint32_t count
+	);
+
+	/*
+	 * Emit a PACKET3 WRITE_DATA targeting a memory address.
+	 *
+	 * @engine_sel: engine selection per packet encoding
+	 *              (e.g., ME=0, PFP=1, CE=2, MEC=3 when applicable)
+	 * @dst_addr:   destination GPU address (64-bit)
+	 * @value:      32-bit value to write
+	 * @wr_confirm: whether to set WR_CONFIRM in the packet
+	 */
+	void (*gfx_write_data_mem)(
+		const struct amdgpu_ip_funcs *funcs,
+		struct amdgpu_cmd_base *base,
+		uint32_t engine_sel,
+		uint64_t dst_addr,
+		uint32_t value,
+		bool wr_confirm
+	);
 
 };
 
@@ -279,4 +498,39 @@ get_pci_addr_from_fd(int fd, struct pci_addr *pci);
 
 bool
 is_support_page_queue(enum amd_ip_block_type ip_type, const struct pci_addr *pci);
+
+int
+find_dri_id_by_pci(const struct pci_addr *pci);
+
+long
+amdgpu_get_ip_schedule_mask(const struct pci_addr *pci, enum amd_ip_block_type ip_type, char *sysfs_path);
+
+bool is_spx_mode(const struct pci_addr *pci);
+
+int
+get_dri_index_from_device(amdgpu_device_handle device, int fd);
+/**
+ * is_apu - Check if the GPU is an APU (accelerated processing unit)
+ * @info: Pointer to amdgpu_gpu_info structure containing device info
+ *
+ * Returns true if the device is an APU, false otherwise.
+ */
+bool is_apu(const struct amdgpu_gpu_info *info);
+
+const char *cmd_get_ip_name(enum amd_ip_block_type ip_type);
+
+int
+amdgpu_bo_alloc_and_map_uq(amdgpu_device_handle device_handle, unsigned int size,
+			       unsigned int alignment, unsigned int heap, uint64_t alloc_flags,
+			       uint64_t mapping_flags, amdgpu_bo_handle *bo, void **cpu,
+			       uint64_t *mc_address, amdgpu_va_handle *va_handle,
+			       uint32_t timeline_syncobj_handle, uint64_t point);
+
+int
+amdgpu_timeline_syncobj_wait(amdgpu_device_handle device_handle,
+				 uint32_t timeline_syncobj_handle, uint64_t point);
+
+void
+amd_ip_blocks_ex_init(struct amdgpu_ip_funcs *funcs);
+
 #endif

@@ -39,10 +39,9 @@ typedef struct data {
 	igt_plane_t *overlay[MAX_PIPES];
 	igt_plane_t *cursor[MAX_PIPES];
 	igt_output_t *output[MAX_PIPES];
-	igt_pipe_t *pipe[MAX_PIPES];
+	igt_crtc_t *crtc[MAX_PIPES];
 	igt_pipe_crc_t *pipe_crc[MAX_PIPES];
 	drmModeModeInfo mode[MAX_PIPES];
-	enum pipe pipe_id[MAX_PIPES];
 	int w[MAX_PIPES];
 	int h[MAX_PIPES];
 	int fd;
@@ -51,24 +50,25 @@ typedef struct data {
 static void test_init(data_t *data)
 {
 	igt_display_t *display = &data->display;
-	int i, n, max_pipes = display->n_pipes;
+	int n = 0;
+	igt_output_t *output;
+	igt_crtc_t *crtc;
 
-	for_each_pipe(display, i) {
-		data->pipe_id[i] = PIPE_A + i;
-		data->pipe[i] = &data->display.pipes[data->pipe_id[i]];
-		data->primary[i] = igt_pipe_get_plane_type(
-			data->pipe[i], DRM_PLANE_TYPE_PRIMARY);
-		data->overlay[i] = igt_pipe_get_plane_type_index(
-			data->pipe[i], DRM_PLANE_TYPE_OVERLAY, 0);
-		data->cursor[i] = igt_pipe_get_plane_type(
-			data->pipe[i], DRM_PLANE_TYPE_CURSOR);
-		data->pipe_crc[i] =
-			igt_pipe_crc_new(data->fd, data->pipe_id[i],
-					 IGT_PIPE_CRC_SOURCE_AUTO);
+	for_each_crtc(display, crtc) {
+		data->crtc[crtc->crtc_index] = crtc;
+		data->primary[crtc->crtc_index] =
+			igt_crtc_get_plane_type(crtc, DRM_PLANE_TYPE_PRIMARY);
+		data->overlay[crtc->crtc_index] =
+			igt_crtc_get_plane_type_index(crtc, DRM_PLANE_TYPE_OVERLAY, 0);
+		data->cursor[crtc->crtc_index] =
+			igt_crtc_get_plane_type(crtc, DRM_PLANE_TYPE_CURSOR);
+		data->pipe_crc[crtc->crtc_index] =
+			igt_crtc_crc_new(crtc, IGT_PIPE_CRC_SOURCE_AUTO);
 	}
 
-	for (i = 0, n = 0; i < display->n_outputs && n < max_pipes; ++i) {
-		igt_output_t *output = &display->outputs[i];
+	for_each_output(display, output) {
+		if (n == igt_display_n_crtcs(display))
+			break;
 
 		data->output[n] = output;
 
@@ -92,10 +92,10 @@ static void test_init(data_t *data)
 static void test_fini(data_t *data)
 {
 	igt_display_t *display = &data->display;
-	int i;
+	igt_crtc_t *crtc;
 
-	for_each_pipe(display, i) {
-		igt_pipe_crc_free(data->pipe_crc[i]);
+	for_each_crtc(display, crtc) {
+		igt_pipe_crc_free(data->pipe_crc[crtc->crtc_index]);
 	}
 
 	igt_display_reset(display);
@@ -122,7 +122,7 @@ static bool is_system_s2idle(void)
 	return strstr(dst, "[s2idle]");
 }
 
-/* return the last hw_sleep duration time */
+/* Return the last hw_sleep duration time */
 static int get_last_hw_sleep_time(void)
 {
 	int fd;
@@ -148,30 +148,35 @@ static void test_hotplug_basic(data_t *data, bool suspend)
 	igt_fb_t ref_fb[MAX_PIPES];
 	igt_crc_t ref_crc[MAX_PIPES], new_crc[MAX_PIPES];
 	igt_display_t *display = &data->display;
-	int i = 0;
+	igt_crtc_t *crtc;
 
 	test_init(data);
 
 	/* Setup all outputs */
-	for_each_pipe(&data->display, i) {
-		output = data->output[i];
+	for_each_crtc(&data->display, crtc) {
+		output = data->output[crtc->crtc_index];
 		if (!output || !igt_output_is_connected(output))
 			continue;
 
-		igt_create_pattern_fb(data->fd, data->w[i], data->h[i],
-				      DRM_FORMAT_XRGB8888, 0, &ref_fb[i]);
-		igt_output_set_pipe(output, data->pipe_id[i]);
-		igt_plane_set_fb(data->primary[i], &ref_fb[i]);
+		igt_create_pattern_fb(data->fd, data->w[crtc->crtc_index],
+				      data->h[crtc->crtc_index],
+				      DRM_FORMAT_XRGB8888, 0,
+				      &ref_fb[crtc->crtc_index]);
+		igt_output_set_crtc(output,
+				    crtc);
+		igt_plane_set_fb(data->primary[crtc->crtc_index],
+				 &ref_fb[crtc->crtc_index]);
 	}
 	igt_display_commit_atomic(display, DRM_MODE_ATOMIC_ALLOW_MODESET, 0);
 
 	/* Collect reference CRCs */
-	for_each_pipe(&data->display, i) {
-		output = data->output[i];
+	for_each_crtc(&data->display, crtc) {
+		output = data->output[crtc->crtc_index];
 		if (!output || !igt_output_is_connected(output))
 			continue;
 
-		igt_pipe_crc_collect_crc(data->pipe_crc[i], &ref_crc[i]);
+		igt_pipe_crc_collect_crc(data->pipe_crc[crtc->crtc_index],
+					 &ref_crc[crtc->crtc_index]);
 	}
 
 	if (suspend) {
@@ -184,23 +189,25 @@ static void test_hotplug_basic(data_t *data, bool suspend)
 					  "Suspend did not reach hardware sleep state\n");
 	}
 
-	/* Trigger hotplug and confirm reference image is the same. */
-	for_each_pipe(&data->display, i) {
-		output = data->output[i];
+	/* Trigger hotplug and confirm the reference image is the same. */
+	for_each_crtc(&data->display, crtc) {
+		output = data->output[crtc->crtc_index];
 		if (!output || !igt_output_is_connected(output))
 			continue;
 
 		igt_amd_trigger_hotplug(data->fd, output->name);
 
-		igt_pipe_crc_collect_crc(data->pipe_crc[i], &new_crc[i]);
-		igt_assert_crc_equal(&ref_crc[i], &new_crc[i]);
-		igt_remove_fb(data->fd, &ref_fb[i]);
+		igt_pipe_crc_collect_crc(data->pipe_crc[crtc->crtc_index],
+					 &new_crc[crtc->crtc_index]);
+		igt_assert_crc_equal(&ref_crc[crtc->crtc_index],
+				     &new_crc[crtc->crtc_index]);
+		igt_remove_fb(data->fd, &ref_fb[crtc->crtc_index]);
 	}
 
 	test_fini(data);
 }
 
-igt_main
+int igt_main()
 {
 	data_t data;
 
@@ -208,7 +215,7 @@ igt_main
 
 	memset(&data, 0, sizeof(data));
 
-	igt_fixture
+	igt_fixture()
 	{
 		data.fd = drm_open_driver_master(DRIVER_AMDGPU);
 
@@ -227,7 +234,7 @@ igt_main
 	igt_describe("Tests HPD on each connected output after a suspend sequence");
 	igt_subtest("basic-suspend") test_hotplug_basic(&data, true);
 
-	igt_fixture
+	igt_fixture()
 	{
 		igt_display_fini(&data.display);
 	}

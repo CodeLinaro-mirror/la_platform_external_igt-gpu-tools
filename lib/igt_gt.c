@@ -483,7 +483,7 @@ void igt_fork_hang_helper(void)
  * Stops the child process spawned with igt_fork_hang_helper().
  *
  * In tests with subtests this function can be called outside of failure
- * catching code blocks like #igt_fixture or #igt_subtest.
+ * catching code blocks like #igt_fixture() or #igt_subtest.
  */
 void igt_stop_hang_helper(void)
 {
@@ -527,6 +527,9 @@ int igt_open_forcewake_handle_for_pcidev(const struct pci_device *pci_dev)
 	const char *debugfs_root = igt_debugfs_mount(), **fn;
 	char path[PATH_MAX];
 	int dirlen, ret;
+
+	if (getenv("IGT_NO_FORCEWAKE"))
+		return -1;
 
 	if (!debugfs_root)
 		return -ENOENT;

@@ -116,7 +116,7 @@ static const char * const unwanted_drivers[] = {
  * SUBTEST: many-reload
  * Description: Reload the Xe driver many times
  */
-igt_main
+int igt_main()
 {
 	igt_describe("Check if xe and friends are not yet loaded, then load them.");
 	igt_subtest("load") {
@@ -134,8 +134,7 @@ igt_main
 
 	igt_subtest("force-load") {
 		for (int i = 0; unwanted_drivers[i] != NULL; i++) {
-			igt_skip_on_f(igt_kmod_is_loaded(unwanted_drivers[i]),
-				      "%s is already loaded\n", unwanted_drivers[i]);
+			igt_intel_driver_unload(unwanted_drivers[i]);
 		}
 
 		load_and_check_xe("force_probe=*");

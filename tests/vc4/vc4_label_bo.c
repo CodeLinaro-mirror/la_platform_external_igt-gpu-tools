@@ -39,17 +39,17 @@ set_label(int fd, int handle, const char *name, int err)
 		do_ioctl(fd, DRM_IOCTL_VC4_LABEL_BO, &label);
 }
 
-igt_main
+int igt_main()
 {
 	int fd;
 
-	igt_fixture {
+	igt_fixture() {
 		fd = drm_open_driver(DRIVER_VC4);
 		igt_require(igt_vc4_is_v3d(fd));
 	}
 
 	igt_subtest("set-label") {
-		int handle = igt_vc4_create_bo(fd, PAGE_SIZE);
+		int handle = igt_vc4_create_bo(fd, VC4_GPU_PAGE_SIZE);
 		set_label(fd, handle, "a test label", 0);
 		set_label(fd, handle, "a new test label", 0);
 		gem_close(fd, handle);
@@ -60,7 +60,7 @@ igt_main
 	}
 
 	igt_subtest("set-bad-name") {
-		int handle = igt_vc4_create_bo(fd, PAGE_SIZE);
+		int handle = igt_vc4_create_bo(fd, VC4_GPU_PAGE_SIZE);
 
 		struct drm_vc4_label_bo label = {
 			.handle = handle,
@@ -74,13 +74,13 @@ igt_main
 	}
 
 	igt_subtest("set-kernel-name") {
-		int handle = igt_vc4_create_bo(fd, PAGE_SIZE);
+		int handle = igt_vc4_create_bo(fd, VC4_GPU_PAGE_SIZE);
 		set_label(fd, handle, "BCL", 0);
 		set_label(fd, handle, "a test label", 0);
 		set_label(fd, handle, "BCL", 0);
 		gem_close(fd, handle);
 	}
 
-	igt_fixture
+	igt_fixture()
 		drm_close_driver(fd);
 }

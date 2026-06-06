@@ -139,7 +139,7 @@ static bool i915_reset_control(int fd, bool enable)
 	return igt_params_set(fd, "reset", "%d", enable);
 }
 
-static void trigger_reset(int fd)
+static void trigger_reset(int fd, bool dump)
 {
 	struct timespec ts = { };
 
@@ -159,7 +159,8 @@ static void trigger_reset(int fd)
 	igt_kmsg(KMSG_DEBUG "Checking that the GPU recovered\n");
 	gem_test_all_engines(fd);
 
-	igt_debugfs_dump(fd, "i915_engine_info");
+	if (dump)
+		igt_debugfs_dump(fd, "i915_engine_info");
 	igt_drop_caches_set(fd, DROP_ACTIVE);
 
 	/* We expect the health check to be quick! */
@@ -199,7 +200,7 @@ static void test_throttle(int fd)
 
 	igt_assert_eq(__gem_throttle(fd), -EIO);
 
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 }
 
 static void test_create(int fd)
@@ -208,7 +209,7 @@ static void test_create(int fd)
 
 	gem_close(fd, gem_create(fd, 4096));
 
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 }
 
 static void test_create_ext(int fd)
@@ -233,7 +234,7 @@ static void test_create_ext(int fd)
 		gem_close(fd, handle);
 	}
 
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 }
 
 static void test_context_create(int fd)
@@ -246,7 +247,7 @@ static void test_context_create(int fd)
 
 	igt_assert_eq(__gem_context_create(fd, &ctx), -EIO);
 
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 }
 
 static void test_execbuf(int fd)
@@ -269,7 +270,7 @@ static void test_execbuf(int fd)
 	igt_assert_eq(__gem_execbuf(fd, &execbuf), -EIO);
 	gem_close(fd, exec.handle);
 
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 }
 
 static int __gem_wait(int fd, uint32_t handle, int64_t timeout)
@@ -409,15 +410,17 @@ static void check_wait_elapsed(const char *prefix, int fd, igt_stats_t *st)
 		 igt_stats_get_median(st)*1e-6,
 		 igt_stats_get_max(st)*1e-6);
 
-	if (st->n_values < 9)
-		return; /* too few for stable median */
+#define NUMBER_OF_MEASURED_CYCLES_NEEDED 9
+	igt_require_f(st->n_values >= NUMBER_OF_MEASURED_CYCLES_NEEDED,
+		      "at least %d completed resets are needed for stable median calculation, %d is too few\n",
+		      NUMBER_OF_MEASURED_CYCLES_NEEDED, st->n_values);
 
 	/*
 	 * Older platforms need to reset the display (incl. modeset to off,
 	 * modeset back on) around resets, so may take a lot longer.
 	 */
 	limit = 250e6;
-	if (intel_gen(intel_get_drm_devid(fd)) < 5)
+	if (intel_gen(intel_get_drm_devid(fd)) < 5 || intel_gen(intel_get_drm_devid(fd)) > 11)
 		limit += 300e6; /* guestimate for 2x worstcase modeset */
 
 	med = igt_stats_get_median(st);
@@ -474,7 +477,7 @@ static void __test_banned(int fd)
 		/* Trigger a reset, making sure we are detected as guilty */
 		ahnd = get_reloc_ahnd(fd, 0);
 		hang = spin_sync(fd, ahnd, intel_ctx_0(fd), 0);
-		trigger_reset(fd);
+		trigger_reset(fd, false);
 		igt_spin_free(fd, hang);
 		put_ahnd(ahnd);
 
@@ -561,7 +564,7 @@ static void test_wait(int fd, unsigned int flags, unsigned int wait)
 
 	igt_require(i915_reset_control(fd, true));
 
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 	drm_close_driver(fd);
 }
 
@@ -579,7 +582,7 @@ static void test_suspend(int fd, int state)
 	igt_system_suspend_autoresume(state, SUSPEND_TEST_DEVICES);
 
 	igt_require(i915_reset_control(fd, true));
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 	drm_close_driver(fd);
 }
 
@@ -641,7 +644,7 @@ static void test_inflight(int fd, unsigned int wait)
 		put_ahnd(ahnd);
 
 		igt_assert(i915_reset_control(fd, true));
-		trigger_reset(fd);
+		trigger_reset(fd, true);
 
 		gem_close(fd, obj[1].handle);
 		drm_close_driver(fd);
@@ -704,7 +707,7 @@ static void test_inflight_suspend(int fd)
 	put_ahnd(ahnd);
 
 	igt_assert(i915_reset_control(fd, true));
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 	drm_close_driver(fd);
 }
 
@@ -790,7 +793,7 @@ static void test_inflight_contexts(int fd, unsigned int wait)
 		put_ahnd(ahnd);
 
 		igt_assert(i915_reset_control(fd, true));
-		trigger_reset(fd);
+		trigger_reset(fd, true);
 
 		for (unsigned int n = 0; n < ARRAY_SIZE(ctx); n++)
 			intel_ctx_destroy(fd, ctx[n]);
@@ -850,7 +853,7 @@ static void test_inflight_external(int fd)
 	igt_spin_free(fd, hang);
 	put_ahnd(ahnd);
 	igt_assert(i915_reset_control(fd, true));
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 	drm_close_driver(fd);
 }
 
@@ -900,7 +903,7 @@ static void test_inflight_internal(int fd, unsigned int wait)
 	put_ahnd(ahnd);
 
 	igt_assert(i915_reset_control(fd, true));
-	trigger_reset(fd);
+	trigger_reset(fd, true);
 	drm_close_driver(fd);
 }
 
@@ -928,7 +931,7 @@ static void reset_stress(int fd, uint64_t ahnd, const intel_ctx_t *ctx0,
 	gem_write(fd, obj.handle, 0, &bbe, sizeof(bbe));
 
 	igt_stats_init(&stats);
-	igt_until_timeout(5) {
+	igt_until_timeout(30) {
 		const intel_ctx_t *ctx = context_create_safe(fd);
 		igt_spin_t *hang;
 		unsigned int i;
@@ -958,7 +961,7 @@ static void reset_stress(int fd, uint64_t ahnd, const intel_ctx_t *ctx0,
 
 		/* Unwedge by forcing a reset. */
 		igt_assert(i915_reset_control(fd, true));
-		trigger_reset(fd);
+		trigger_reset(fd, false);
 
 		gem_quiescent_gpu(fd);
 
@@ -977,6 +980,9 @@ static void reset_stress(int fd, uint64_t ahnd, const intel_ctx_t *ctx0,
 		gem_sync(fd, obj.handle);
 		igt_spin_free(fd, hang);
 		intel_ctx_destroy(fd, ctx);
+
+		if (stats.n_values >= NUMBER_OF_MEASURED_CYCLES_NEEDED)
+			break;
 	}
 	check_wait_elapsed(name, fd, &stats);
 	igt_stats_fini(&stats);
@@ -989,22 +995,25 @@ static void reset_stress(int fd, uint64_t ahnd, const intel_ctx_t *ctx0,
  */
 static void test_reset_stress(int fd, unsigned int flags)
 {
-	const intel_ctx_t *ctx0 = context_create_safe(fd);
-	uint64_t ahnd = get_reloc_ahnd(fd, ctx0->id);
+	for_each_physical_ring(e, fd) {
+		const intel_ctx_t *ctx0 = NULL;
+		uint64_t ahnd = 0;
 
-	for_each_ring(e, fd) {
-		struct intel_execution_engine2 engine;
+		igt_dynamic(e->name) {
+			struct intel_execution_engine2 engine;
 
-		engine = gem_eb_flags_to_engine(eb_ring(e));
+			engine = gem_eb_flags_to_engine(eb_ring(e));
+			igt_skip_on(gem_engine_can_block_ggtt_binder(fd, &engine));
 
-		if (gem_engine_can_block_ggtt_binder(fd, &engine))
-			continue;
+			ctx0 = context_create_safe(fd);
+			ahnd = get_reloc_ahnd(fd, ctx0->id);
 
-		reset_stress(fd, ahnd, ctx0, e->name, eb_ring(e), flags);
+			reset_stress(fd, ahnd, ctx0, e->name, eb_ring(e), flags);
+		}
+
+		put_ahnd(ahnd);
+		intel_ctx_destroy(fd, ctx0);
 	}
-
-	intel_ctx_destroy(fd, ctx0);
-	put_ahnd(ahnd);
 }
 
 /*
@@ -1016,20 +1025,22 @@ static void display_helper(igt_display_t *dpy, int *done)
 	const int commit = dpy->is_atomic ? COMMIT_ATOMIC : COMMIT_LEGACY;
 	struct igt_fb fb = {};
 
+	igt_install_exit_handler(igt_drm_debug_mask_reset_exit_handler);
+	igt_drm_debug_mask_update(DRM_UT_DRIVER);
+
 	while (!READ_ONCE(*done)) {
 		drmModeModeInfoPtr mode;
 		igt_plane_t *primary;
 		igt_output_t *output;
-		int pipe;
+		igt_crtc_t *crtc;
 
-		pipe = rand() % dpy->n_pipes;
-		if (!dpy->pipes[pipe].enabled)
-			continue;
-		output = igt_get_single_output_for_pipe(dpy, pipe);
+		crtc = igt_random_crtc(dpy);
+
+		output = igt_get_single_output_for_crtc(crtc);
 		if (!output)
 			continue;
 
-		igt_output_set_pipe(output, pipe);
+		igt_output_set_crtc(output, crtc);
 		mode = igt_output_get_mode(output);
 
 		if (fb.width != mode->hdisplay || fb.height != mode->vdisplay) {
@@ -1090,9 +1101,9 @@ exit_handler(int sig)
 	igt_force_gpu_reset(fd);
 }
 
-igt_main
+int igt_main()
 {
-	igt_fixture {
+	igt_fixture() {
 		fd = drm_open_driver(DRIVER_INTEL);
 		igt_device_drop_master(fd);
 
@@ -1140,19 +1151,19 @@ igt_main
 	igt_subtest("in-flight-suspend")
 		test_inflight_suspend(fd);
 
-	igt_subtest_group {
-		igt_fixture {
+	igt_subtest_group() {
+		igt_fixture() {
 			igt_require(gem_has_contexts(fd));
 		}
 
-		igt_subtest("reset-stress")
+		igt_subtest_with_dynamic("reset-stress")
 			test_reset_stress(fd, 0);
 
-		igt_subtest("unwedge-stress")
+		igt_subtest_with_dynamic("unwedge-stress")
 			test_reset_stress(fd, TEST_WEDGE);
 	}
 
-	igt_subtest_group {
+	igt_subtest_group() {
 		const struct {
 			unsigned int wait;
 			const char *name;
@@ -1181,12 +1192,12 @@ igt_main
 		}
 	}
 
-	igt_subtest_group {
+	igt_subtest_group() {
 		igt_display_t display = {
-			.drm_fd = -1, .n_pipes = IGT_MAX_PIPES
+			.drm_fd = -1, .n_crtcs = IGT_MAX_PIPES
 		};
 
-		igt_fixture {
+		igt_fixture() {
 			igt_device_set_master(fd);
 
 			igt_display_require(&display, fd);
@@ -1197,11 +1208,11 @@ igt_main
 		igt_subtest("kms")
 			test_kms(fd, &display);
 
-		igt_fixture {
+		igt_fixture() {
 			intel_allocator_multiprocess_stop();
 		}
 	}
 
-	igt_fixture
+	igt_fixture()
 		drm_close_driver(fd);
 }

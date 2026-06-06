@@ -40,6 +40,8 @@
  * Description:
  *	Kernel dynamic selftests to check eudebug functionality.
  * Functionality: eudebug kunit
+ * Mega feature: EUdebug
+ * Sub-category: kunit eudebug
  */
 
 static const char *live_tests[] = {
@@ -51,7 +53,7 @@ static const char *live_tests[] = {
 	"xe_eudebug",
 };
 
-igt_main
+int igt_main()
 {
 	int i;
 

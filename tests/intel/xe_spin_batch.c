@@ -276,7 +276,8 @@ static void xe_spin_fixed_duration(int fd, int gt, int class, int flags)
 	exec_queue = xe_exec_queue_create(fd, vm, hwe, ext);
 	ahnd = intel_allocator_open(fd, 0, INTEL_ALLOCATOR_RELOC);
 	bo_size = xe_bb_size(fd, sizeof(*spin));
-	bo = xe_bo_create(fd, vm, bo_size, vram_if_possible(fd, 0), 0);
+	bo = xe_bo_create(fd, vm, bo_size, vram_if_possible(fd, 0),
+			  DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM);
 	spin = xe_bo_map(fd, bo, bo_size);
 	spin_addr = intel_allocator_alloc_with_strategy(ahnd, bo, bo_size, 0,
 							ALLOC_STRATEGY_LOW_TO_HIGH);
@@ -332,6 +333,7 @@ static void xe_spin_mem_copy_region(int fd, struct drm_xe_engine_class_instance 
 	int32_t src_handle, dst_handle;
 	struct blt_mem_object src, dst;
 	struct xe_spin_mem_copy mem_copy = {
+		.fd = fd,
 		.src = &src,
 		.dst = &dst,
 	};
@@ -347,8 +349,10 @@ static void xe_spin_mem_copy_region(int fd, struct drm_xe_engine_class_instance 
 					 ALLOC_STRATEGY_LOW_TO_HIGH, 0);
 
 	/* Create source and destination objects used for the copy */
-	src_handle = xe_bo_create(fd, 0, copy_size, region, 0);
-	dst_handle = xe_bo_create(fd, 0, copy_size, region, 0);
+	src_handle = xe_bo_create(fd, 0, copy_size, region,
+				  DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM);
+	dst_handle = xe_bo_create(fd, 0, copy_size, region,
+				  DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM);
 	blt_set_mem_object(mem_copy.src, src_handle, copy_size, width, width, height, region,
 			   intel_get_uc_mocs_index(fd), DEFAULT_PAT_INDEX, COMPRESSION_DISABLED);
 	blt_set_mem_object(mem_copy.dst, dst_handle, copy_size, width, width, height, region,
@@ -361,7 +365,8 @@ static void xe_spin_mem_copy_region(int fd, struct drm_xe_engine_class_instance 
 						   mem_copy.dst->size, 0, mem_copy.dst->pat_index);
 
 	/* Create spinner */
-	bo = xe_bo_create(fd, vm, bo_size, vram_if_possible(fd, 0), 0);
+	bo = xe_bo_create(fd, vm, bo_size, vram_if_possible(fd, 0),
+			  DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM);
 	spin = xe_bo_map(fd, bo, bo_size);
 	spin_addr = intel_allocator_alloc_with_strategy(ahnd, bo, bo_size, 0,
 							ALLOC_STRATEGY_LOW_TO_HIGH);
@@ -442,7 +447,8 @@ static void exec_store(int fd, struct drm_xe_engine_class_instance *eci,
 	vm = xe_vm_create(fd, 0, 0);
 	exec_queue = xe_exec_queue_create(fd, vm, eci, 0);
 	bb_size = xe_bb_size(fd, sizeof(*data));
-	bb = xe_bo_create(fd, vm, bb_size, vram_if_possible(fd, eci->gt_id), 0);
+	bb = xe_bo_create(fd, vm, bb_size, vram_if_possible(fd, eci->gt_id),
+			  DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM);
 	bb_addr = intel_allocator_alloc_with_strategy(ahnd, bb, bb_size, 0,
 						      ALLOC_STRATEGY_LOW_TO_HIGH);
 	data = xe_bo_map(fd, bb, bb_size);
@@ -521,14 +527,14 @@ static void xe_spin_timestamp_check(int fd, struct drm_xe_engine_class_instance 
 	run_spinner(fd, eci);
 }
 
-igt_main
+int igt_main()
 {
 	struct drm_xe_engine_class_instance *hwe;
 	int fd;
 	int gt, class;
 	struct igt_collection *regions;
 
-	igt_fixture {
+	igt_fixture() {
 		fd = drm_open_driver(DRIVER_XE);
 		regions = xe_get_memory_region_set(fd, DRM_XE_MEM_REGION_CLASS_SYSMEM,
 						   DRM_XE_MEM_REGION_CLASS_VRAM);
@@ -571,6 +577,6 @@ igt_main
 				xe_spin_mem_copy(fd, hwe, regions);
 	}
 
-	igt_fixture
+	igt_fixture()
 		drm_close_driver(fd);
 }

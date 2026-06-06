@@ -16,6 +16,7 @@ static const char *env_var_names[] = {
 	"IGT_HOOK_TEST",
 	"IGT_HOOK_SUBTEST",
 	"IGT_HOOK_DYN_SUBTEST",
+	"IGT_HOOK_KMOD_UNBIND_MODULE_NAME",
 	"IGT_HOOK_RESULT",
 };
 
@@ -148,15 +149,15 @@ static void test_all_env_vars(void)
 	free(line);
 }
 
-igt_main
+int igt_main()
 {
 	test_invalid_hook_descriptors();
 
 	igt_subtest("help-description")
 		test_print_help();
 
-	igt_subtest_group {
-		igt_fixture {
+	igt_subtest_group() {
+		igt_fixture() {
 			igt_require_f(system(NULL), "Shell seems not to be available\n");
 		}
 

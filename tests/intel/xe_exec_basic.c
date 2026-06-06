@@ -58,16 +58,16 @@
  *
  * SUBTEST: multigpu-once-%s
  * Description: Run %arg[1] test only once on multiGPU
- * Sub-category: MultiGPU
+ * Mega feature: MultiGPU
  * Test category: functionality test
  *
  * SUBTEST: multigpu-many-execqueues-many-vm-%s
- * Sub-category: MultiGPU
+ * Mega feature: MultiGPU
  * Description: Run %arg[1] test on many exec_queues and many VMs on multiGPU
  * Test category: stress test
  *
  * SUBTEST: multigpu-no-exec-%s
- * Sub-category: MultiGPU
+ * Mega feature: MultiGPU
  * Description: Run no-exec %arg[1] test on multiGPU
  * Test category: functionality test
  *
@@ -314,7 +314,7 @@ test_exec(int fd, struct drm_xe_engine_class_instance *eci,
 	}
 }
 
-igt_main
+int igt_main()
 {
 	struct drm_xe_engine_class_instance *hwe;
 	const struct section {
@@ -345,45 +345,63 @@ igt_main
 	};
 	int fd;
 
-	igt_fixture
+	igt_fixture()
 		fd = drm_open_driver(DRIVER_XE);
 
 	for (const struct section *s = sections; s->name; s++) {
-		igt_subtest_f("once-%s", s->name)
+		igt_subtest_with_dynamic_f("once-%s", s->name)
 			xe_for_each_engine(fd, hwe)
-				test_exec(fd, hwe, 1, 1, 1, s->flags);
+				igt_dynamic_f("%s%d",
+					      xe_engine_class_short_string(hwe->engine_class),
+					      hwe->engine_instance)
+					test_exec(fd, hwe, 1, 1, 1, s->flags);
 
-		igt_subtest_f("twice-%s", s->name)
+		igt_subtest_with_dynamic_f("twice-%s", s->name)
 			xe_for_each_engine(fd, hwe)
-				test_exec(fd, hwe, 1, 2, 1, s->flags);
+				igt_dynamic_f("%s%d",
+					      xe_engine_class_short_string(hwe->engine_class),
+					      hwe->engine_instance)
+					test_exec(fd, hwe, 1, 2, 1, s->flags);
 
-		igt_subtest_f("many-%s", s->name)
+		igt_subtest_with_dynamic_f("many-%s", s->name)
 			xe_for_each_engine(fd, hwe)
-				test_exec(fd, hwe, 1,
+				igt_dynamic_f("%s%d",
+					      xe_engine_class_short_string(hwe->engine_class),
+					      hwe->engine_instance)
+					test_exec(fd, hwe, 1,
 					  s->flags & (REBIND | INVALIDATE) ?
 					  64 : 1024, 1,
 					  s->flags);
 
-		igt_subtest_f("many-execqueues-%s", s->name)
+		igt_subtest_with_dynamic_f("many-execqueues-%s", s->name)
 			xe_for_each_engine(fd, hwe)
-				test_exec(fd, hwe, 16,
+				igt_dynamic_f("%s%d",
+					      xe_engine_class_short_string(hwe->engine_class),
+					      hwe->engine_instance)
+					test_exec(fd, hwe, 16,
 					  s->flags & (REBIND | INVALIDATE) ?
 					  64 : 1024, 1,
 					  s->flags);
 
-		igt_subtest_f("many-execqueues-many-vm-%s", s->name)
+		igt_subtest_with_dynamic_f("many-execqueues-many-vm-%s", s->name)
 			xe_for_each_engine(fd, hwe)
-				test_exec(fd, hwe, 16,
+				igt_dynamic_f("%s%d",
+					      xe_engine_class_short_string(hwe->engine_class),
+					      hwe->engine_instance)
+					test_exec(fd, hwe, 16,
 					  s->flags & (REBIND | INVALIDATE) ?
 					  64 : 1024, 16,
 					  s->flags);
 
-		igt_subtest_f("no-exec-%s", s->name)
+		igt_subtest_with_dynamic_f("no-exec-%s", s->name)
 			xe_for_each_engine(fd, hwe)
-				test_exec(fd, hwe, 1, 0, 1, s->flags);
+				igt_dynamic_f("%s%d",
+					      xe_engine_class_short_string(hwe->engine_class),
+					      hwe->engine_instance)
+					test_exec(fd, hwe, 1, 0, 1, s->flags);
 	}
 
-	igt_fixture
+	igt_fixture()
 		drm_close_driver(fd);
 
 	for (const struct section *s = sections; s->name; s++) {

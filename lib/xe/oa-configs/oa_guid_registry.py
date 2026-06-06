@@ -103,6 +103,8 @@ class Registry:
                            'MTL',
                            'LNL',
                            'BMG',
+                           'PTL',
+                           'CRI',
                           )
         if name in known_chipsets:
             return name

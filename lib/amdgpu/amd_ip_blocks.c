@@ -35,9 +35,14 @@ sdma_ring_write_linear(const struct amdgpu_ip_funcs *func,
 
 	i = 0;
 	j = 0;
+
+	/* Guard: write_length must be DWORD-aligned (bytes) */
+	igt_assert_f(ring_context->write_length % 4 == 0,
+		     "SDMA write_linear: write_length %lu not DWORD-aligned\n",
+		     (unsigned long)ring_context->write_length);
 	if (func->family_id == AMDGPU_FAMILY_SI)
 		ring_context->pm4[i++] = SDMA_PACKET_SI(SDMA_OPCODE_WRITE, 0, 0, 0,
-					 ring_context->write_length);
+					 ring_context->write_length / 4);
 	else
 		ring_context->pm4[i++] = SDMA_PACKET(SDMA_OPCODE_WRITE,
 					 SDMA_WRITE_SUB_OPCODE_LINEAR,
@@ -46,14 +51,20 @@ sdma_ring_write_linear(const struct amdgpu_ip_funcs *func,
 	ring_context->pm4[i++] = lower_32_bits(ring_context->bo_mc);
 	ring_context->pm4[i++] = upper_32_bits(ring_context->bo_mc);
 	if (func->family_id >= AMDGPU_FAMILY_AI)
-		ring_context->pm4[i++] = ring_context->write_length - 1;
+		ring_context->pm4[i++] = ring_context->write_length / 4 - 1;
 	else
-		ring_context->pm4[i++] = ring_context->write_length;
+		ring_context->pm4[i++] = ring_context->write_length / 4;
 
-	while (j++ < ring_context->write_length)
+	while (j++ < ring_context->write_length / 4)
 		ring_context->pm4[i++] = func->deadbeaf;
 
 	*pm4_dw = i;
+
+	/* Guard: ensure PM4 packet fits in allocated buffer */
+	if (ring_context->pm4_size > 0)
+		igt_assert_f(*pm4_dw <= ring_context->pm4_size,
+			     "SDMA write_linear: pm4_dw %u exceeds buffer %u\n",
+			     *pm4_dw, ring_context->pm4_size);
 
 	return 0;
 }
@@ -70,9 +81,9 @@ sdma_ring_bad_write_linear(const struct amdgpu_ip_funcs *func,
 	j = 0;
 
 	if (cmd_error == CMD_STREAM_EXEC_INVALID_PACKET_LENGTH)
-		stream_length = ring_context->write_length / 16;
+		stream_length = ring_context->write_length / 4 / 16;
 	else
-		stream_length = ring_context->write_length;
+		stream_length = ring_context->write_length / 4;
 
 	if (cmd_error == CMD_STREAM_EXEC_INVALID_OPCODE)
 		opcode = 0xf2;
@@ -81,7 +92,7 @@ sdma_ring_bad_write_linear(const struct amdgpu_ip_funcs *func,
 
 	if (func->family_id == AMDGPU_FAMILY_SI)
 		ring_context->pm4[i++] = SDMA_PACKET_SI(opcode, 0, 0, 0,
-					 ring_context->write_length);
+					 ring_context->write_length / 4);
 	else
 		ring_context->pm4[i++] = SDMA_PACKET(opcode,
 					 SDMA_WRITE_SUB_OPCODE_LINEAR,
@@ -97,9 +108,9 @@ sdma_ring_bad_write_linear(const struct amdgpu_ip_funcs *func,
 		ring_context->pm4[i++] = upper_32_bits(ring_context->bo_mc);
 	}
 	if (func->family_id >= AMDGPU_FAMILY_AI)
-		ring_context->pm4[i++] = ring_context->write_length - 1;
+		ring_context->pm4[i++] = ring_context->write_length / 4 - 1;
 	else
-		ring_context->pm4[i++] = ring_context->write_length;
+		ring_context->pm4[i++] = ring_context->write_length / 4;
 
 	while (j++ < stream_length)
 		ring_context->pm4[i++] = func->deadbeaf;
@@ -232,14 +243,28 @@ gfx_ring_write_linear(const struct amdgpu_ip_funcs *func,
 	i = 0;
 	j = 0;
 
-	ring_context->pm4[i++] = PACKET3(PACKET3_WRITE_DATA, 2 +  ring_context->write_length);
+	/* Guard: write_length must be DWORD-aligned (bytes) */
+	igt_assert_f(ring_context->write_length % 4 == 0,
+		     "GFX write_linear: write_length %lu not DWORD-aligned\n",
+		     (unsigned long)ring_context->write_length);
+	if (ring_context->pm4_size > 0)
+		igt_assert_f(ring_context->write_length / 4 + 4 <= ring_context->pm4_size,
+			     "GFX write_linear: %lu DWORDs + 4 header > pm4 buffer %u\n",
+			     (unsigned long)(ring_context->write_length / 4),
+			     ring_context->pm4_size);
+
+	ring_context->pm4[i++] = PACKET3(PACKET3_WRITE_DATA, 2 + ring_context->write_length / 4);
 	ring_context->pm4[i++] = WRITE_DATA_DST_SEL(5) | WR_CONFIRM;
 	ring_context->pm4[i++] = lower_32_bits(ring_context->bo_mc);
 	ring_context->pm4[i++] = upper_32_bits(ring_context->bo_mc);
-	while (j++ < ring_context->write_length)
+	while (j++ < ring_context->write_length / 4)
 		ring_context->pm4[i++] = func->deadbeaf;
 
 	*pm4_dw = i;
+	if (ring_context->pm4_size > 0)
+		igt_assert_f(*pm4_dw <= ring_context->pm4_size,
+			     "GFX write_linear: pm4_dw %u exceeds buffer %u\n",
+			     *pm4_dw, ring_context->pm4_size);
 	return 0;
 }
 
@@ -259,6 +284,8 @@ gfx_ring_bad_write_linear(const struct amdgpu_ip_funcs *func,
 	  */
 	if (cmd_error == CMD_STREAM_EXEC_INVALID_PACKET_LENGTH)
 		stream_length = ring_context->write_length / 16;
+	else if (cmd_error == CMD_STREAM_EXEC_INVALID_PACKET_LENGTH_OVERSIZE)
+		stream_length = ring_context->write_length * 2;
 	else
 		stream_length = ring_context->write_length;
 
@@ -464,6 +491,573 @@ x_compare_pattern(const struct amdgpu_ip_funcs *func,
 	return ret;
 }
 
+#ifdef AMDGPU_USERQ_ENABLED
+static void amdgpu_alloc_doorbell(amdgpu_device_handle device_handle,
+				  struct amdgpu_userq_bo *doorbell_bo,
+				  unsigned int size, unsigned int domain)
+{
+	struct amdgpu_bo_alloc_request req = {0};
+	amdgpu_bo_handle buf_handle;
+	int r;
+
+	req.alloc_size = ALIGN(size, PAGE_SIZE);
+	req.preferred_heap = domain;
+	r = amdgpu_bo_alloc(device_handle, &req, &buf_handle);
+	igt_assert_eq(r, 0);
+
+	doorbell_bo->handle = buf_handle;
+	doorbell_bo->size = req.alloc_size;
+
+	r = amdgpu_bo_cpu_map(doorbell_bo->handle,
+			      (void **)&doorbell_bo->ptr);
+	igt_assert_eq(r, 0);
+}
+
+int
+amdgpu_bo_alloc_and_map_uq(amdgpu_device_handle device_handle, unsigned int size,
+			   unsigned int alignment, unsigned int heap, uint64_t alloc_flags,
+			   uint64_t mapping_flags, amdgpu_bo_handle *bo, void **cpu,
+			   uint64_t *mc_address, amdgpu_va_handle *va_handle,
+			   uint32_t timeline_syncobj_handle, uint64_t point)
+{
+	struct amdgpu_bo_alloc_request request = {};
+	amdgpu_bo_handle buf_handle;
+	uint64_t vmc_addr;
+	int r;
+
+	request.alloc_size = size;
+	request.phys_alignment = alignment;
+	request.preferred_heap = heap;
+	request.flags = alloc_flags;
+
+	r = amdgpu_bo_alloc(device_handle, &request, &buf_handle);
+	if (r)
+		return r;
+
+	r = amdgpu_va_range_alloc(device_handle,
+				  amdgpu_gpu_va_range_general,
+				  size, alignment, 0, &vmc_addr,
+				  va_handle, 0);
+	if (r)
+		goto error_va_alloc;
+
+	r = amdgpu_bo_va_op_raw2(device_handle, buf_handle, 0,
+				 ALIGN(size, getpagesize()), vmc_addr,
+				 AMDGPU_VM_PAGE_READABLE |
+				 AMDGPU_VM_PAGE_WRITEABLE |
+				 AMDGPU_VM_PAGE_EXECUTABLE |
+				 mapping_flags,
+				 AMDGPU_VA_OP_MAP,
+				 timeline_syncobj_handle,
+				 point, 0, 0);
+	if (r)
+		goto error_va_map;
+
+	if (cpu) {
+		r = amdgpu_bo_cpu_map(buf_handle, cpu);
+		if (r)
+			goto error_cpu_map;
+	}
+
+	*bo = buf_handle;
+	*mc_address = vmc_addr;
+
+	return 0;
+
+error_cpu_map:
+	amdgpu_bo_va_op(buf_handle, 0, size, vmc_addr, 0, AMDGPU_VA_OP_UNMAP);
+error_va_map:
+	amdgpu_va_range_free(*va_handle);
+error_va_alloc:
+	amdgpu_bo_free(buf_handle);
+	return r;
+}
+
+static void amdgpu_bo_unmap_and_free_uq(amdgpu_device_handle device_handle,
+					amdgpu_bo_handle bo, amdgpu_va_handle va_handle,
+					uint64_t mc_addr, uint64_t size,
+					uint32_t timeline_syncobj_handle,
+					uint64_t point, uint64_t syncobj_handles_array,
+					uint32_t num_syncobj_handles)
+{
+	amdgpu_bo_cpu_unmap(bo);
+	amdgpu_bo_va_op_raw2(device_handle, bo, 0, size, mc_addr, 0, AMDGPU_VA_OP_UNMAP,
+				  timeline_syncobj_handle, point,
+				  syncobj_handles_array, num_syncobj_handles);
+	amdgpu_va_range_free(va_handle);
+	amdgpu_bo_free(bo);
+}
+
+int amdgpu_timeline_syncobj_wait(amdgpu_device_handle device_handle,
+				 uint32_t timeline_syncobj_handle, uint64_t point)
+{
+	uint32_t flags = DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED;
+	int r;
+
+	r = amdgpu_cs_syncobj_query2(device_handle, &timeline_syncobj_handle,
+				     &point, 1, flags);
+	if (r)
+		return r;
+
+	r = amdgpu_cs_syncobj_timeline_wait(device_handle, &timeline_syncobj_handle,
+					    &point, 1, INT64_MAX,
+					    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+					    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+					    NULL);
+	if (r)
+		igt_warn("Timeline timed out\n");
+	return r;
+}
+
+static
+int wait_for_packet_consumption(struct amdgpu_ring_context *ring_context)
+{
+	uint64_t count = 0;
+
+	while (*ring_context->rptr_cpu == *ring_context->wptr_cpu) {
+		if (count > 2000) {
+			igt_warn("Timeout waiting for bad packet consumption\n");
+			return -ETIMEDOUT;
+		}
+		count++;
+		usleep(1000);
+	}
+	return 0;
+}
+
+static
+int create_sync_signal(amdgpu_device_handle device,
+                             struct amdgpu_ring_context *ring_context,
+                             uint64_t timeout)
+{
+	uint32_t syncarray[1];
+	struct drm_amdgpu_userq_signal signal_data;
+	int r;
+
+	syncarray[0] = ring_context->timeline_syncobj_handle;
+	signal_data.queue_id = ring_context->queue_id;
+	signal_data.syncobj_handles = (uintptr_t)syncarray;
+	signal_data.num_syncobj_handles = 1;
+	signal_data.bo_read_handles = 0;
+	signal_data.bo_write_handles = 0;
+	signal_data.num_bo_read_handles = 0;
+	signal_data.num_bo_write_handles = 0;
+
+	r = amdgpu_userq_signal(device, &signal_data);
+	if (r)
+		return r;
+
+	return amdgpu_cs_syncobj_wait(device, &ring_context->timeline_syncobj_handle,
+				  1, timeout, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+}
+
+static int
+user_queue_submit(amdgpu_device_handle device, struct amdgpu_ring_context *ring_context,
+			      unsigned int ip_type, uint64_t mc_address)
+{
+	int r;
+	uint32_t control = ring_context->pm4_dw;
+	uint64_t timeout;
+	unsigned int nop_count;
+	struct timespec ts;
+	uint64_t current_ns;
+	unsigned int i, j;
+	uint64_t va, value;
+	unsigned num_fences_in_iter;
+	struct amdgpu_userq_params *userq_params;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	current_ns = (uint64_t)ts.tv_sec * NSEC_PER_SEC + ts.tv_nsec;
+	timeout = current_ns + (60 * NSEC_PER_SEC);
+
+	if (ip_type == AMD_IP_DMA) {
+		amdgpu_sdma_pkt_begin();
+		/* For SDMA, we need to align the IB to 8 DW boundary */
+		nop_count = (2 - lower_32_bits(*ring_context->wptr_cpu)) & 7;
+		for (i = 0; i < nop_count; i++)
+			amdgpu_pkt_add_dw(SDMA_PKT_HEADER_OP(SDMA_NOP));
+		amdgpu_pkt_add_dw(SDMA_PKT_HEADER_OP(SDMA_OP_INDIRECT));
+		amdgpu_pkt_add_dw(lower_32_bits(mc_address) & 0xffffffe0); // 32-byte aligned
+		amdgpu_pkt_add_dw(upper_32_bits(mc_address));
+		amdgpu_pkt_add_dw(control); // IB length in DWORDS
+		amdgpu_pkt_add_dw(lower_32_bits(ring_context->csa.mc_addr)); // CSA MC address low
+		amdgpu_pkt_add_dw(upper_32_bits(ring_context->csa.mc_addr)); // CSA MC address high
+		amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OP_PROTECTED_FENCE, SDMA_SUB_OP_PROTECTED_FENCE, 0));
+#if DETECT_CC_GCC && (DETECT_ARCH_X86 || DETECT_ARCH_X86_64)
+		asm volatile ("mfence" : : : "memory");
+#endif
+		/* Below call update the wptr address so will wait till all writes are completed */
+		amdgpu_sdma_pkt_end();
+	} else {
+		amdgpu_pkt_begin();
+
+		if (ring_context->userq_params) {
+			userq_params = ring_context->userq_params;
+
+			if (userq_params->job_start_write_data_va_addr) {
+				amdgpu_pkt_add_dw(PACKET3(PACKET3_WRITE_DATA, 4));
+				amdgpu_pkt_add_dw(WRITE_DATA_DST_SEL(5) | WR_CONFIRM | WRITE_DATA_CACHE_POLICY(3));
+				va = userq_params->job_start_write_data_va_addr;
+				value = userq_params->job_start_write_data_val;
+				amdgpu_pkt_add_dw(lower_32_bits(va));
+				amdgpu_pkt_add_dw(upper_32_bits(va));
+				amdgpu_pkt_add_dw(lower_32_bits(value));
+				amdgpu_pkt_add_dw(upper_32_bits(value));
+			}
+
+			if (ring_context->userq_params->num_fences) {
+				for (i = 0; i < userq_params->num_fences; i = i + ring_context->max_num_fences_fwm) {
+					num_fences_in_iter = (i + ring_context->max_num_fences_fwm > userq_params->num_fences) ?
+							     userq_params->num_fences - i : ring_context->max_num_fences_fwm;
+					amdgpu_pkt_add_dw(PACKET3(PACKET3_FENCE_WAIT_MULTI, num_fences_in_iter * 4));
+					amdgpu_pkt_add_dw(FWM_ENGINE_SEL(1) | FWM_POLL_INTERVAL(4));
+					for (j = 0; j < num_fences_in_iter; j++) {
+						va = userq_params->fence_info[i + j].va;
+						value = userq_params->fence_info[i + j].value;
+						amdgpu_pkt_add_dw(lower_32_bits(va));
+						amdgpu_pkt_add_dw(upper_32_bits(va));
+						amdgpu_pkt_add_dw(lower_32_bits(value));
+						amdgpu_pkt_add_dw(upper_32_bits(value));
+					}
+				}
+			}
+		}
+
+		/* Prepare the Indirect IB to submit the IB to user queue */
+		amdgpu_pkt_add_dw(PACKET3(PACKET3_INDIRECT_BUFFER, 2));
+		amdgpu_pkt_add_dw(lower_32_bits(mc_address));
+		amdgpu_pkt_add_dw(upper_32_bits(mc_address));
+
+		if (ip_type == AMD_IP_GFX)
+			amdgpu_pkt_add_dw(control | S_3F3_INHERIT_VMID_MQD_GFX(1));
+		else
+			amdgpu_pkt_add_dw(control | S_3F3_VALID_COMPUTE(1)
+						| S_3F3_INHERIT_VMID_MQD_COMPUTE(1));
+
+		amdgpu_pkt_add_dw(PACKET3(PACKET3_PROTECTED_FENCE_SIGNAL, 0));
+
+		/* empty dword is needed for fence signal pm4 */
+		amdgpu_pkt_add_dw(0);
+#if DETECT_CC_GCC && (DETECT_ARCH_X86 || DETECT_ARCH_X86_64)
+	asm volatile ("mfence" : : : "memory");
+#endif
+		/* Below call update the wptr address so will wait till all writes are completed */
+		amdgpu_pkt_end();
+	}
+
+#if DETECT_CC_GCC && (DETECT_ARCH_X86 || DETECT_ARCH_X86_64)
+	asm volatile ("mfence" : : : "memory");
+#endif
+	ring_context->doorbell_cpu[DOORBELL_INDEX] = *ring_context->wptr_cpu;
+
+	switch (ring_context->submit_mode) {
+	case UQ_SUBMIT_NO_SYNC:
+		/* Error injection: wait for packet consumption without sync */
+		r = wait_for_packet_consumption(ring_context);
+		break;
+	case UQ_SUBMIT_NORMAL:
+	default:
+		/* Standard submission with full synchronization */
+		r = create_sync_signal(device, ring_context, timeout);
+		break;
+	}
+	return r;
+}
+
+static void
+user_queue_destroy(amdgpu_device_handle device_handle, struct amdgpu_ring_context *ctxt,
+			       unsigned int type)
+{
+	int r;
+
+	if (type > AMD_IP_DMA) {
+		igt_info("Invalid IP not supported for UMQ Submission\n");
+		return;
+	}
+
+	/* Free the Usermode Queue */
+	r = amdgpu_free_userqueue(device_handle, ctxt->queue_id);
+	igt_assert_eq(r, 0);
+
+	switch (type) {
+	case AMD_IP_GFX:
+		amdgpu_bo_unmap_and_free_uq(device_handle, ctxt->csa.handle,
+					    ctxt->csa.va_handle,
+					    ctxt->csa.mc_addr, ctxt->info.gfx.csa_size,
+					    ctxt->timeline_syncobj_handle, ++ctxt->point,
+					    0, 0);
+
+		amdgpu_bo_unmap_and_free_uq(device_handle, ctxt->shadow.handle,
+					    ctxt->shadow.va_handle,
+					    ctxt->shadow.mc_addr, ctxt->info.gfx.shadow_size,
+					    ctxt->timeline_syncobj_handle, ++ctxt->point,
+					    0, 0);
+
+		r = amdgpu_timeline_syncobj_wait(device_handle, ctxt->timeline_syncobj_handle,
+						 ctxt->point);
+		igt_assert_eq(r, 0);
+		break;
+
+	case AMD_IP_COMPUTE:
+		amdgpu_bo_unmap_and_free_uq(device_handle, ctxt->eop.handle,
+					    ctxt->eop.va_handle,
+					    ctxt->eop.mc_addr, 256,
+					    ctxt->timeline_syncobj_handle, ++ctxt->point,
+					    0, 0);
+
+		r = amdgpu_timeline_syncobj_wait(device_handle, ctxt->timeline_syncobj_handle,
+						 ctxt->point);
+		igt_assert_eq(r, 0);
+		break;
+
+	case AMD_IP_DMA:
+		amdgpu_bo_unmap_and_free_uq(device_handle, ctxt->csa.handle,
+					    ctxt->csa.va_handle,
+					    ctxt->csa.mc_addr, ctxt->info.gfx.csa_size,
+					    ctxt->timeline_syncobj_handle, ++ctxt->point,
+					    0, 0);
+
+		r = amdgpu_timeline_syncobj_wait(device_handle, ctxt->timeline_syncobj_handle,
+						 ctxt->point);
+		igt_assert_eq(r, 0);
+		break;
+
+	default:
+		igt_info("IP invalid for cleanup\n");
+	}
+
+	r = amdgpu_cs_destroy_syncobj(device_handle, ctxt->timeline_syncobj_handle);
+	igt_assert_eq(r, 0);
+
+	/* Clean up doorbell*/
+	r = amdgpu_bo_cpu_unmap(ctxt->doorbell.handle);
+	igt_assert_eq(r, 0);
+
+	r = amdgpu_bo_free(ctxt->doorbell.handle);
+	igt_assert_eq(r, 0);
+
+	/* Clean up rptr wptr queue */
+	amdgpu_bo_unmap_and_free(ctxt->rptr.handle, ctxt->rptr.va_handle,
+				 ctxt->rptr.mc_addr, 8);
+
+	amdgpu_bo_unmap_and_free(ctxt->wptr.handle, ctxt->wptr.va_handle,
+				 ctxt->wptr.mc_addr, 8);
+
+	amdgpu_bo_unmap_and_free(ctxt->queue.handle, ctxt->queue.va_handle,
+				 ctxt->queue.mc_addr, USERMODE_QUEUE_SIZE);
+}
+
+static void
+user_queue_create(amdgpu_device_handle device_handle, struct amdgpu_ring_context *ctxt,
+			      unsigned int type)
+{
+	int r;
+	uint64_t gtt_flags = 0, queue_flags = 0;
+	struct drm_amdgpu_userq_mqd_gfx11 gfx_mqd;
+	struct drm_amdgpu_userq_mqd_sdma_gfx11 sdma_mqd;
+	struct drm_amdgpu_userq_mqd_compute_gfx11 compute_mqd;
+	void *mqd;
+
+	if (type > AMD_IP_DMA) {
+		igt_info("Invalid IP not supported for UMQ Submission\n");
+		return;
+	}
+
+	if (ctxt->secure) {
+		gtt_flags |= AMDGPU_GEM_CREATE_ENCRYPTED;
+		queue_flags |= AMDGPU_USERQ_CREATE_FLAGS_QUEUE_SECURE;
+	}
+
+	if (ctxt->priority)
+		queue_flags |= ctxt->priority & AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_MASK;
+
+	r = amdgpu_query_uq_fw_area_info(device_handle, AMD_IP_GFX, 0, &ctxt->info);
+	igt_assert_eq(r, 0);
+
+	r = amdgpu_cs_create_syncobj2(device_handle, 0, &ctxt->timeline_syncobj_handle);
+	igt_assert_eq(r, 0);
+
+	r = amdgpu_bo_alloc_and_map_uq(device_handle, USERMODE_QUEUE_SIZE,
+				       ALIGNMENT,
+				       AMDGPU_GEM_DOMAIN_GTT,
+				       gtt_flags,
+				       AMDGPU_VM_MTYPE_UC,
+				       &ctxt->queue.handle, &ctxt->queue.ptr,
+				       &ctxt->queue.mc_addr, &ctxt->queue.va_handle,
+				       ctxt->timeline_syncobj_handle, ++ctxt->point);
+	igt_assert_eq(r, 0);
+
+	r = amdgpu_bo_alloc_and_map_uq(device_handle, 8,
+				       ALIGNMENT,
+				       AMDGPU_GEM_DOMAIN_GTT,
+				       gtt_flags,
+				       AMDGPU_VM_MTYPE_UC,
+				       &ctxt->wptr.handle, &ctxt->wptr.ptr,
+				       &ctxt->wptr.mc_addr, &ctxt->wptr.va_handle,
+				       ctxt->timeline_syncobj_handle, ++ctxt->point);
+	igt_assert_eq(r, 0);
+
+	r = amdgpu_bo_alloc_and_map_uq(device_handle, 8,
+				       ALIGNMENT,
+				       AMDGPU_GEM_DOMAIN_GTT,
+				       gtt_flags,
+				       AMDGPU_VM_MTYPE_UC,
+				       &ctxt->rptr.handle, &ctxt->rptr.ptr,
+				       &ctxt->rptr.mc_addr, &ctxt->rptr.va_handle,
+				       ctxt->timeline_syncobj_handle, ++ctxt->point);
+	igt_assert_eq(r, 0);
+
+	switch (type) {
+	case AMD_IP_GFX:
+		r = amdgpu_bo_alloc_and_map_uq(device_handle, ctxt->info.gfx.shadow_size,
+					       ctxt->info.gfx.shadow_alignment,
+					       AMDGPU_GEM_DOMAIN_GTT,
+					       gtt_flags,
+					       AMDGPU_VM_MTYPE_UC,
+					       &ctxt->shadow.handle, NULL,
+					       &ctxt->shadow.mc_addr, &ctxt->shadow.va_handle,
+					       ctxt->timeline_syncobj_handle, ++ctxt->point);
+		igt_assert_eq(r, 0);
+
+		r = amdgpu_bo_alloc_and_map_uq(device_handle, ctxt->info.gfx.csa_size,
+					       ctxt->info.gfx.csa_alignment,
+					       AMDGPU_GEM_DOMAIN_GTT,
+					       gtt_flags,
+					       AMDGPU_VM_MTYPE_UC,
+					       &ctxt->csa.handle, NULL,
+					       &ctxt->csa.mc_addr, &ctxt->csa.va_handle,
+					       ctxt->timeline_syncobj_handle, ++ctxt->point);
+		igt_assert_eq(r, 0);
+
+		gfx_mqd.shadow_va = ctxt->shadow.mc_addr;
+		gfx_mqd.csa_va = ctxt->csa.mc_addr;
+		mqd = &gfx_mqd;
+		break;
+
+	case AMD_IP_COMPUTE:
+		r = amdgpu_bo_alloc_and_map_uq(device_handle, 256,
+					       ALIGNMENT,
+					       AMDGPU_GEM_DOMAIN_GTT,
+					       gtt_flags,
+					       AMDGPU_VM_MTYPE_UC,
+					       &ctxt->eop.handle, NULL,
+					       &ctxt->eop.mc_addr, &ctxt->eop.va_handle,
+					       ctxt->timeline_syncobj_handle, ++ctxt->point);
+		igt_assert_eq(r, 0);
+		compute_mqd.eop_va = ctxt->eop.mc_addr;
+		mqd = &compute_mqd;
+		break;
+
+	case AMD_IP_DMA:
+		r = amdgpu_bo_alloc_and_map_uq(device_handle, ctxt->info.gfx.csa_size,
+					       ctxt->info.gfx.csa_alignment,
+					       AMDGPU_GEM_DOMAIN_GTT,
+					       gtt_flags,
+					       AMDGPU_VM_MTYPE_UC,
+					       &ctxt->csa.handle, NULL,
+					       &ctxt->csa.mc_addr, &ctxt->csa.va_handle,
+					       ctxt->timeline_syncobj_handle, ++ctxt->point);
+		igt_assert_eq(r, 0);
+		sdma_mqd.csa_va = ctxt->csa.mc_addr;
+		mqd = &sdma_mqd;
+		break;
+
+	default:
+		igt_info("Unsupported IP for UMQ submission\n");
+		return;
+
+	}
+
+	r = amdgpu_timeline_syncobj_wait(device_handle, ctxt->timeline_syncobj_handle,
+					 ctxt->point);
+	igt_assert_eq(r, 0);
+
+	amdgpu_alloc_doorbell(device_handle, &ctxt->doorbell, PAGE_SIZE,
+			      AMDGPU_GEM_DOMAIN_DOORBELL);
+
+	ctxt->doorbell_cpu = (uint64_t *)ctxt->doorbell.ptr;
+	ctxt->wptr_cpu = (uint64_t *)ctxt->wptr.ptr;
+	ctxt->rptr_cpu = (uint64_t *)ctxt->rptr.ptr;
+
+	ctxt->queue_cpu = (uint32_t *)ctxt->queue.ptr;
+	memset(ctxt->queue_cpu, 0, USERMODE_QUEUE_SIZE);
+
+	/* get db bo handle */
+	amdgpu_bo_export(ctxt->doorbell.handle, amdgpu_bo_handle_type_kms, &ctxt->db_handle);
+
+	/* Create the Usermode Queue */
+	switch (type) {
+	case AMD_IP_GFX:
+		r = amdgpu_create_userqueue(device_handle, AMDGPU_HW_IP_GFX,
+					    ctxt->db_handle, DOORBELL_INDEX,
+					    ctxt->queue.mc_addr, USERMODE_QUEUE_SIZE,
+					    ctxt->wptr.mc_addr, ctxt->rptr.mc_addr,
+					    mqd, queue_flags, &ctxt->queue_id);
+		igt_assert_eq(r, 0);
+		break;
+
+	case AMD_IP_COMPUTE:
+		r = amdgpu_create_userqueue(device_handle, AMDGPU_HW_IP_COMPUTE,
+					    ctxt->db_handle, DOORBELL_INDEX,
+					    ctxt->queue.mc_addr, USERMODE_QUEUE_SIZE,
+					    ctxt->wptr.mc_addr, ctxt->rptr.mc_addr,
+					    mqd, queue_flags, &ctxt->queue_id);
+		igt_assert_eq(r, 0);
+		break;
+
+	case AMD_IP_DMA:
+		r = amdgpu_create_userqueue(device_handle, AMDGPU_HW_IP_DMA,
+					    ctxt->db_handle, DOORBELL_INDEX,
+					    ctxt->queue.mc_addr, USERMODE_QUEUE_SIZE,
+					    ctxt->wptr.mc_addr, ctxt->rptr.mc_addr,
+					    mqd, queue_flags, &ctxt->queue_id);
+		igt_assert_eq(r, 0);
+		break;
+
+	default:
+		igt_info("Unsupported IP, failed to create user queue\n");
+		return;
+
+	}
+}
+#else
+int
+amdgpu_bo_alloc_and_map_uq(amdgpu_device_handle device_handle, unsigned int size,
+			   unsigned int alignment, unsigned int heap, uint64_t alloc_flags,
+			   uint64_t mapping_flags, amdgpu_bo_handle *bo, void **cpu,
+			   uint64_t *mc_address, amdgpu_va_handle *va_handle,
+			   uint32_t timeline_syncobj_handle, uint64_t point)
+{
+	return 0;
+}
+
+int
+amdgpu_timeline_syncobj_wait(amdgpu_device_handle device_handle,
+	uint32_t timeline_syncobj_handle, uint64_t point)
+{
+	return 0;
+}
+
+static int
+user_queue_submit(amdgpu_device_handle device, struct amdgpu_ring_context *ring_context,
+	unsigned int ip_type, uint64_t mc_address)
+{
+	return 0;
+}
+
+static void
+user_queue_destroy(amdgpu_device_handle device_handle, struct amdgpu_ring_context *ctxt,
+	unsigned int type)
+{
+}
+
+static void
+user_queue_create(amdgpu_device_handle device_handle, struct amdgpu_ring_context *ctxt,
+	unsigned int type)
+{
+}
+#endif
+
 static struct amdgpu_ip_funcs gfx_v8_x_ip_funcs = {
 	.family_id = FAMILY_VI,
 	.align_mask = 0xff,
@@ -479,6 +1073,9 @@ static struct amdgpu_ip_funcs gfx_v8_x_ip_funcs = {
 	.compare_pattern = x_compare_pattern,
 	.get_reg_offset = gfx_v8_0_get_reg_offset,
 	.wait_reg_mem = gfx_ring_wait_reg_mem,
+	.userq_create = user_queue_create,
+	.userq_submit = user_queue_submit,
+	.userq_destroy = user_queue_destroy,
 };
 
 static struct amdgpu_ip_funcs sdma_v3_x_ip_funcs = {
@@ -496,6 +1093,9 @@ static struct amdgpu_ip_funcs sdma_v3_x_ip_funcs = {
 	.compare_pattern = x_compare_pattern,
 	.get_reg_offset = gfx_v8_0_get_reg_offset,
 	.wait_reg_mem = sdma_ring_wait_reg_mem,
+	.userq_create = user_queue_create,
+	.userq_submit = user_queue_submit,
+	.userq_destroy = user_queue_destroy,
 };
 
 struct amdgpu_ip_block_version gfx_v8_x_ip_block = {
@@ -535,6 +1135,21 @@ amdgpu_device_ip_block_add(struct amdgpu_ip_block_version *ip_block_version)
 
 	amdgpu_ips.ip_blocks[amdgpu_ips.num_ip_blocks++] = ip_block_version;
 
+	return 0;
+}
+
+static int
+amdgpu_device_ip_block_ex_setup(struct amdgpu_ip_block_version *ip_block_version)
+{
+	if (amdgpu_ips.num_ip_blocks >= AMD_IP_MAX)
+		return -1;
+
+	if (ip_block_version->funcs &&
+		(!ip_block_version->funcs->gfx_program_compute ||
+		 !ip_block_version->funcs->gfx_dispatch_direct ||
+		 !ip_block_version->funcs->gfx_write_confirm )) {
+		amd_ip_blocks_ex_init(ip_block_version->funcs);
+	}
 	return 0;
 }
 
@@ -718,9 +1333,11 @@ int setup_amdgpu_ip_blocks(uint32_t major, uint32_t minor, struct amdgpu_gpu_inf
 		{"GFX10",				GFX10},
 		{"GFX10_3",				GFX10_3},
 		{"GFX11",				GFX11},
+		{"GFX12",				GFX12},
 		{},
 	};
 	struct chip_info *info = &g_chip;
+	int i;
 
 	g_pChip = &g_chip;
 
@@ -815,7 +1432,9 @@ int setup_amdgpu_ip_blocks(uint32_t major, uint32_t minor, struct amdgpu_gpu_inf
 	igt_info("amdgpu: %s (family_id, chip_external_rev): (%u, %u)\n",
 				info->name, amdinfo->family_id, amdinfo->chip_external_rev);
 
-	if (info->family >= CHIP_GFX1100) {
+	if (info->family >= CHIP_GFX1200) {
+		info->chip_class = GFX12;
+	} else if (info->family >= CHIP_GFX1100) {
 		info->chip_class = GFX11;
 	} else if (info->family >= CHIP_SIENNA_CICHLID) {
 		info->chip_class = GFX10_3;
@@ -845,30 +1464,62 @@ int setup_amdgpu_ip_blocks(uint32_t major, uint32_t minor, struct amdgpu_gpu_inf
 	case GFX10:/* tested */
 	case GFX10_3: /* tested */
 	case GFX11: /* tested */
-		amdgpu_device_ip_block_add(&gfx_v8_x_ip_block);
-		amdgpu_device_ip_block_add(&compute_v8_x_ip_block);
-		amdgpu_device_ip_block_add(&sdma_v3_x_ip_block);
-		/*
-		 * The handling of a particular family _id is done into
-		 * each function and as a result the field family_id would be overwritten
-		 * during initialization which matches to actual family_id.
-		 * The initial design assumed that for different GPU families, we may
-		 * have different implementations, but it is not necessary.
-		 * TO DO: move family id as a parameter into IP functions and
-		 * remove it as a field
-		 */
-		for (int i = 0; i <  amdgpu_ips.num_ip_blocks; i++) {
-			amdgpu_ips.ip_blocks[i]->funcs->family_id = amdinfo->family_id;
-			amdgpu_ips.ip_blocks[i]->funcs->chip_external_rev = amdinfo->chip_external_rev;
-			amdgpu_ips.ip_blocks[i]->funcs->chip_rev = amdinfo->chip_rev;
-		}
+	case GFX12: /* tested */
 		/* extra precaution if re-factor again */
 		igt_assert_eq(gfx_v8_x_ip_block.major, 8);
 		igt_assert_eq(compute_v8_x_ip_block.major, 8);
 		igt_assert_eq(sdma_v3_x_ip_block.major, 3);
 
+		/* Add three default IP blocks: GFX, Compute, and SDMA.
+		 *
+		 * These represent the base hardware engines available on the ASIC.
+		 * - gfx_v8_x_ip_block: graphics + compute pipeline control
+		 * - compute_v8_x_ip_block: dedicated compute support (user queues, shaders)
+		 * - sdma_v3_x_ip_block: asynchronous DMA engine for buffer transfers
+		 */
+		amdgpu_device_ip_block_add(&gfx_v8_x_ip_block);
+		amdgpu_device_ip_block_add(&compute_v8_x_ip_block);
+		amdgpu_device_ip_block_add(&sdma_v3_x_ip_block);
+
+		/* Assign the actual hardware identifiers to all registered IP blocks.
+		 *
+		 * These fields are taken from amdinfo (queried from the kernel):
+		 * - family_id: ASIC family (gfx9/gfx10/gfx11/gfx12, etc.)
+		 * - chip_external_rev: revision exposed to firmware
+		 * - chip_rev: internal revision used by HW-specific hooks
+		 */
+		for (i = 0; i < amdgpu_ips.num_ip_blocks; i++) {
+			amdgpu_ips.ip_blocks[i]->funcs->family_id = amdinfo->family_id;
+			amdgpu_ips.ip_blocks[i]->funcs->chip_external_rev = amdinfo->chip_external_rev;
+			amdgpu_ips.ip_blocks[i]->funcs->chip_rev = amdinfo->chip_rev;
+		}
+
+		/* Configure ASIC-specific function hooks.
+		 *
+		 * Depending on family_id, each IP block installs the correct
+		 * callback implementations for:
+		 * - PM4 packet encoding (e.g., gfx10/gfx11/gfx12 differences)
+		 * - Register offsets (PGM_LO/PGM_RSRC, etc.)
+		 * - Compute and dispatch programming
+		 *
+		 * This ensures that test code emits commands in the correct
+		 * hardware-specific format for the active GPU.
+		 */
+		for (i = 0; i < amdgpu_ips.num_ip_blocks; i++)
+			amdgpu_device_ip_block_ex_setup(amdgpu_ips.ip_blocks[i]);
+
+		/* Sanity-check the initialized IP blocks to ensure the family_id matches
+		 * the ASIC info from the kernel. If these assertions fail, it usually
+		 * means that:
+		 * - IP block registration order changed, or
+		 * - amdinfo data mismatches the active hooks, or
+		 * - future refactoring broke expected initialization paths.
+		 */
 		igt_assert_eq(gfx_v8_x_ip_block.funcs->family_id, amdinfo->family_id);
 		igt_assert_eq(sdma_v3_x_ip_block.funcs->family_id, amdinfo->family_id);
+
+
+
 		break;
 	default:
 		igt_info("amdgpu: GFX11 or old.\n");
@@ -1158,6 +1809,45 @@ int get_pci_addr_from_fd(int fd, struct pci_addr *pci)
 	return 0;
 }
 
+/**
+ * Find corresponding dri_id from PCI address
+ * @param pci Pointer to PCI address structure
+ * @return Found dri_id, -1 if failed
+ */
+int find_dri_id_by_pci(const struct pci_addr *pci)
+{
+	char pci_str[32];
+	char path[256];
+	char buffer[128];
+	FILE *dri_fp;
+	int dri_id;
+
+	if (!pci)
+		return -1;
+
+	snprintf(pci_str, sizeof(pci_str), "%04x:%02x:%02x.%01x",
+	pci->domain, pci->bus, pci->device, pci->function);
+
+	/* Search for corresponding dri_id (typically not very large, limit to 1024 here) */
+	for (dri_id = 0; dri_id < 1024; dri_id++) {
+		snprintf(path, sizeof(path), "/sys/class/drm/card%d/device/uevent", dri_id);
+		dri_fp = fopen(path, "r");
+		if (!dri_fp)
+		continue;
+
+		/* Read uevent file to find matching PCI address */
+		while (fgets(buffer, sizeof(buffer), dri_fp)) {
+			if (strstr(buffer, "PCI_SLOT_NAME=") && strstr(buffer, pci_str)) {
+			fclose(dri_fp);
+			return dri_id;
+			}
+		}
+		fclose(dri_fp);
+	}
+
+	return -1;
+}
+
 /*
  * Function to check if page queue files exist for a given IP block type and PCI address
  */
@@ -1182,4 +1872,152 @@ bool is_support_page_queue(enum amd_ip_block_type ip_type, const struct pci_addr
 
 	/* Return true if files matching the pattern were found, otherwise return false */
 	return (ret == 0 && glob_result.gl_pathc > 0);
+}
+
+int get_dri_index_from_device(amdgpu_device_handle device, int fd)
+{
+	/* For AMDGPU, the DRI index is typically available through the render node */
+	/* We can use the device fd to determine the appropriate debugfs path */
+	char path[64];
+	char target[1024];
+	ssize_t len;
+	int dri_index = 0;
+
+	/* Try to read the symlink from /proc/self/fd */
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+
+	len = readlink(path, target, sizeof(target) - 1);
+	if (len != -1) {
+		target[len] = '\0';
+		/* Extract DRI index from path like /dev/dri/renderD128 */
+		if (sscanf(target, "/dev/dri/renderD%d", &dri_index) == 1) {
+			return dri_index;
+		}
+		/* Try card path as well */
+		if (sscanf(target, "/dev/dri/card%d", &dri_index) == 1) {
+			return dri_index;
+		}
+	}
+
+	return 0;
+}
+
+bool is_apu(const struct amdgpu_gpu_info *info)
+{
+	return !!(info && (info->ids_flags & AMDGPU_IDS_FLAGS_FUSION));
+}
+
+/**
+ * Get IP block name string
+ */
+const char *cmd_get_ip_name(enum amd_ip_block_type ip_type)
+{
+	switch (ip_type) {
+	case AMD_IP_GFX:
+		return "GFX";
+	case AMD_IP_COMPUTE:
+		return "Compute";
+	case AMD_IP_DMA:
+		return "DMA";
+	case AMD_IP_UVD:
+		return "UVD";
+	case AMD_IP_VCE:
+		return "VCE";
+	case AMD_IP_UVD_ENC:
+		return "UVD_ENC";
+	case AMD_IP_VCN_DEC:
+		return "VCN_DEC";
+	case AMD_IP_VCN_ENC:
+		return "VCN_ENC";
+	case AMD_IP_VCN_JPEG:
+		return "VCN_JPEG";
+	case AMD_IP_VPE:
+		return "VPE";
+	default:
+		return "Unknown";
+	}
+}
+
+bool is_spx_mode(const struct pci_addr *pci)
+{
+	char path[256];
+	char buffer[16] = {0};
+	FILE *fp;
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%01x/current_compute_partition",
+		 pci->domain, pci->bus, pci->device, pci->function);
+
+	/* If file doesn't exist, assume SPX or non-partitioned capable */
+	if (access(path, R_OK) != 0)
+		return true;
+
+	fp = fopen(path, "r");
+	if (!fp)
+		return true;
+
+	if (fgets(buffer, sizeof(buffer), fp)) {
+		if (strstr(buffer, "SPX")) {
+			fclose(fp);
+			return true;
+		}
+	}
+	fclose(fp);
+	return false;
+}
+
+long amdgpu_get_ip_schedule_mask(const struct pci_addr *pci, enum amd_ip_block_type ip_type, char *sysfs_path)
+{
+	char sysfs_local[256];
+	char *sysfs = sysfs_path ? sysfs_path : sysfs_local;
+	char cmd[512];
+	char buffer[128];
+	FILE *fp;
+	long sched_mask = 0;
+	int dri_id;
+	const char *mask_name = NULL;
+
+	switch (ip_type) {
+	case AMD_IP_GFX:
+		mask_name = "amdgpu_gfx_sched_mask";
+		break;
+	case AMD_IP_COMPUTE:
+		mask_name = "amdgpu_compute_sched_mask";
+		break;
+	case AMD_IP_DMA:
+		mask_name = "amdgpu_sdma_sched_mask";
+		break;
+	case AMD_IP_VCN_UNIFIED:
+		mask_name = "amdgpu_vcn_sched_mask";
+		break;
+	case AMD_IP_VCN_JPEG:
+		mask_name = "amdgpu_jpeg_sched_mask";
+		break;
+	default:
+		return 0;
+	}
+
+	snprintf(sysfs, 256, "/sys/kernel/debug/dri/%04x:%02x:%02x.%01x/%s",
+		 pci->domain, pci->bus, pci->device, pci->function, mask_name);
+
+	if (access(sysfs, F_OK) != 0) {
+		dri_id = find_dri_id_by_pci(pci);
+		if (dri_id < 0)
+			dri_id = 0;
+
+		snprintf(sysfs, 256, "/sys/kernel/debug/dri/%d/%s", dri_id, mask_name);
+	}
+
+	if (access(sysfs, R_OK) != 0)
+		return 1;
+
+	snprintf(cmd, sizeof(cmd) - 1, "sudo cat %s", sysfs);
+
+	fp = popen(cmd, "r");
+	if (fp) {
+		if (fgets(buffer, sizeof(buffer), fp))
+			sched_mask = strtol(buffer, NULL, 16);
+		pclose(fp);
+	}
+
+	return sched_mask;
 }

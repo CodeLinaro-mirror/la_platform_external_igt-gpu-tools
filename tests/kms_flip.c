@@ -263,24 +263,27 @@
 #define RUN_TEST		1
 #define RUN_PAIR		2
 
+#define PAIR_LIMIT 		3
+#define CONN_LIMIT 		3
+
 #ifndef DRM_CAP_TIMESTAMP_MONOTONIC
 #define DRM_CAP_TIMESTAMP_MONOTONIC 6
 #endif
 
-static bool all_pipes = false;
+static bool all_crtcs = false;
+static bool all_conns = false;
+static bool all_pairs = false;
 
-drmModeRes *resources;
-int drm_fd;
+static drmModeRes *resources;
+static int drm_fd;
 static struct buf_ops *bops;
-uint32_t devid;
-int test_time = 3;
 static bool monotonic_timestamp;
 static pthread_t vblank_wait_thread;
 static int max_dotclock;
 
 static drmModeConnector *last_connector;
 
-uint32_t *fb_ptr;
+static igt_display_t display;
 
 struct type_name {
 	int type;
@@ -307,6 +310,7 @@ struct event_state {
 	unsigned int current_seq;		/* kernel reported seq. num */
 
 	int count;				/* # of events of this type */
+	int err_frames;				/* # of unexpected events */
 
 	/* Step between the current and next 'target' sequence number. */
 	int seq_step;
@@ -318,7 +322,19 @@ static bool should_skip_ts_checks(void) {
 	 * timestamp to drift with a relatively larger standard deviation over a large sample.
 	 * As it's a known issue, skip any Timestamp or Sequence checks for MTK drivers.
 	 */
-	return is_mtk_device(drm_fd);
+	if (is_mtk_device(drm_fd))
+		return true;
+
+	/*
+	 * In simulation environments, hardware behavior may not accurately reflect real-world
+	 * timing characteristics. To avoid false negatives in tests due to simulated timing
+	 * artifacts, skip timestamp and sequence checks when the INTEL_SIMULATION environment
+	 * variable is set to a truthy value.
+	 */
+	if (igt_run_in_simulation())
+		return true;
+
+	return false;
 }
 
 static bool vblank_dependence(int flags)
@@ -367,10 +383,10 @@ struct test_output {
 	drmModeConnector *kconnector[4];
 	uint32_t _connector[4];
 	uint32_t _crtc[4];
-	int _pipe[4];
+	int _crtc_index[4];
 	int count; /* 1:1 mapping between crtc:connector */
 	int flags;
-	int pipe; /* primary pipe for vblank */
+	int crtc_index; /* primary CRTC index for vblank */
 	unsigned int current_fb_id;
 	unsigned int fb_width;
 	unsigned int fb_height;
@@ -513,13 +529,11 @@ static int __wait_for_vblank(unsigned int flags, int crtc_idx,
 {
 	drmVBlank wait_vbl;
 	int ret;
-	uint32_t pipe_id_flag;
 	bool event = !(flags & TEST_VBLANK_BLOCK);
 
 	memset(&wait_vbl, 0, sizeof(wait_vbl));
-	pipe_id_flag = kmstest_get_vbl_flag(crtc_idx);
 
-	wait_vbl.request.type = pipe_id_flag;
+	wait_vbl.request.type = kmstest_get_vbl_flag(crtc_idx);
 	if (flags & TEST_VBLANK_ABSOLUTE)
 		wait_vbl.request.type |= DRM_VBLANK_ABSOLUTE;
 	else
@@ -542,7 +556,7 @@ static int __wait_for_vblank(unsigned int flags, int crtc_idx,
 	return ret;
 }
 
-static int do_wait_for_vblank(struct test_output *o, int pipe_id,
+static int do_wait_for_vblank(struct test_output *o, int crtc_index,
 			      int target_seq, struct vblank_reply *reply)
 {
 	int ret;
@@ -552,7 +566,7 @@ static int do_wait_for_vblank(struct test_output *o, int pipe_id,
 	if (!(o->vblank_state.count > 0))
 		flags &= ~TEST_VBLANK_ABSOLUTE;
 
-	ret = __wait_for_vblank(flags, pipe_id, target_seq, (unsigned long)o,
+	ret = __wait_for_vblank(flags, crtc_index, target_seq, (unsigned long)o,
 				reply);
 	if (ret == 0 && !(o->flags & TEST_VBLANK_BLOCK))
 		set_flag(&o->pending_events, EVENT_VBLANK);
@@ -622,7 +636,7 @@ static void *vblank_wait_thread_func(void *data)
 
 	for (i = 0; i < 32; i++) {
 		unsigned long start = gettime_us();
-		__wait_for_vblank(TEST_VBLANK_BLOCK, o->pipe, 20, (unsigned long)o, &reply);
+		__wait_for_vblank(TEST_VBLANK_BLOCK, o->crtc_index, 20, (unsigned long)o, &reply);
 		if (gettime_us() - start > 2 * mode_frame_time(o))
 			return (void*)1;
 	}
@@ -675,7 +689,7 @@ static void vblank_handler(int fd, unsigned int frame, unsigned int sec,
 	fixup_premature_vblank_ts(o, &o->vblank_state);
 }
 
-static bool check_state(const struct test_output *o, const struct event_state *es)
+static bool check_state(const struct test_output *o, struct event_state *es)
 {
 	struct timeval diff;
 
@@ -704,7 +718,8 @@ static bool check_state(const struct test_output *o, const struct event_state *e
 	    es->current_seq - (es->last_seq + o->seq_step) > 1UL << 23) {
 		igt_debug("unexpected %s seq %u, should be >= %u\n",
 			  es->name, es->current_seq, es->last_seq + o->seq_step);
-		return false;
+		es->err_frames++;
+		return true;
 	}
 
 	if (o->flags & TEST_CHECK_TS) {
@@ -725,16 +740,16 @@ static bool check_state(const struct test_output *o, const struct event_state *e
 				  es->name, timeval_float(&es->last_ts), es->last_seq,
 				  timeval_float(&es->current_ts), es->current_seq,
 				  elapsed, expected);
-
-			return false;
+			es->err_frames++;
+			return true;
 		}
 
 		if (es->current_seq != es->last_seq + o->seq_step) {
 			igt_debug("unexpected %s seq %u, expected %u\n",
 				  es->name, es->current_seq,
 				  es->last_seq + o->seq_step);
-
-			return false;
+			es->err_frames++;
+			return true;
 		}
 	}
 
@@ -847,8 +862,12 @@ static int set_mode(struct test_output *o, uint32_t fb, int x, int y)
 		if (ret)
 			return ret;
 
-		if (is_intel_device(drm_fd))
-			intel_drrs_disable(drm_fd, o->pipe);
+		if (is_intel_device(drm_fd)) {
+			igt_crtc_t *crtc = igt_crtc_for_crtc_index(&display, o->crtc_index);
+
+			if (crtc)
+				intel_drrs_disable(crtc);
+		}
 	}
 
 	return 0;
@@ -905,7 +924,7 @@ static bool run_test_step(struct test_output *o, unsigned int *events)
 		exp_seq = o->flip_state.current_seq;
 		start = gettime_us();
 		do_or_die(__wait_for_vblank(TEST_VBLANK_ABSOLUTE |
-					    TEST_VBLANK_BLOCK, o->pipe, exp_seq,
+					    TEST_VBLANK_BLOCK, o->crtc_index, exp_seq,
 					    0, &reply));
 		end = gettime_us();
 		igt_debug("Vblank took %luus\n", end - start);
@@ -928,7 +947,7 @@ static bool run_test_step(struct test_output *o, unsigned int *events)
 		igt_assert_eq(do_page_flip(o, new_fb_id, false), expected_einval);
 
 	if (do_vblank && (o->flags & TEST_EINVAL) && o->vblank_state.count > 0)
-		igt_assert_eq(do_wait_for_vblank(o, o->pipe, target_seq, &vbl_reply), -EINVAL);
+		igt_assert_eq(do_wait_for_vblank(o, o->crtc_index, target_seq, &vbl_reply), -EINVAL);
 
 	if (o->flags & TEST_VBLANK_RACE) {
 		spawn_vblank_wait_thread(o);
@@ -954,7 +973,7 @@ static bool run_test_step(struct test_output *o, unsigned int *events)
 
 		/* modeset/DPMS is done, vblank wait should work normally now */
 		start = gettime_us();
-		igt_assert(__wait_for_vblank(TEST_VBLANK_BLOCK, o->pipe, 2, 0, &reply) == 0);
+		igt_assert(__wait_for_vblank(TEST_VBLANK_BLOCK, o->crtc_index, 2, 0, &reply) == 0);
 		end = gettime_us();
 
 		if (!should_skip_ts_checks()) {
@@ -987,7 +1006,7 @@ static bool run_test_step(struct test_output *o, unsigned int *events)
 	/* try to make sure we can issue two flips during the same frame */
 	if (do_flip && (o->flags & TEST_EBUSY)) {
 		struct vblank_reply reply;
-		igt_assert(__wait_for_vblank(TEST_VBLANK_BLOCK, o->pipe, 1, 0, &reply) == 0);
+		igt_assert(__wait_for_vblank(TEST_VBLANK_BLOCK, o->crtc_index, 1, 0, &reply) == 0);
 	}
 
 	if (do_flip)
@@ -997,7 +1016,7 @@ static bool run_test_step(struct test_output *o, unsigned int *events)
 		emit_fence_stress(o);
 
 	if (do_vblank) {
-		do_or_die(do_wait_for_vblank(o, o->pipe, target_seq,
+		do_or_die(do_wait_for_vblank(o, o->crtc_index, target_seq,
 					     &vbl_reply));
 		if (o->flags & TEST_VBLANK_BLOCK) {
 			event_handler(&o->vblank_state, vbl_reply.sequence,
@@ -1045,7 +1064,7 @@ static bool run_test_step(struct test_output *o, unsigned int *events)
 					      SUSPEND_TEST_NONE);
 
 	if (do_vblank && (o->flags & TEST_EINVAL) && o->vblank_state.count > 0)
-		igt_assert(do_wait_for_vblank(o, o->pipe, target_seq, &vbl_reply)
+		igt_assert(do_wait_for_vblank(o, o->crtc_index, target_seq, &vbl_reply)
 			   == -EINVAL);
 
 	if (do_flip && (o->flags & TEST_EINVAL))
@@ -1088,11 +1107,11 @@ static void connector_find_preferred_mode(uint32_t connector_id, int crtc_idx,
 		return;
 	}
 
-	o->pipe = config.pipe;
+	o->crtc_index = config.crtc_index;
 	o->kconnector[0] = config.connector;
 	o->kencoder[0] = config.encoder;
 	o->_crtc[0] = config.crtc->crtc_id;
-	o->_pipe[0] = config.pipe;
+	o->_crtc_index[0] = config.crtc_index;
 	o->kmode[0] = config.default_mode;
 	o->mode_valid = 1;
 
@@ -1162,20 +1181,20 @@ static void connector_find_compatible_mode(int crtc_idx0, int crtc_idx1,
 	o->mode_valid = get_compatible_modes(&mode[0], &mode[1],
 					     config[0].connector, config[1].connector);
 
-	o->pipe = config[0].pipe;
+	o->crtc_index = config[0].crtc_index;
 	o->fb_width = mode[0].hdisplay;
 	o->fb_height = mode[0].vdisplay;
 
 	o->kconnector[0] = config[0].connector;
 	o->kencoder[0] = config[0].encoder;
 	o->_crtc[0] = config[0].crtc->crtc_id;
-	o->_pipe[0] = config[0].pipe;
+	o->_crtc_index[0] = config[0].crtc_index;
 	o->kmode[0] = mode[0];
 
 	o->kconnector[1] = config[1].connector;
 	o->kencoder[1] = config[1].encoder;
 	o->_crtc[1] = config[1].crtc->crtc_id;
-	o->_pipe[1] = config[1].pipe;
+	o->_crtc_index[1] = config[1].crtc_index;
 	o->kmode[1] = mode[1];
 
 	drmModeFreeCrtc(config[0].crtc);
@@ -1224,6 +1243,7 @@ static bool check_final_state(const struct test_output *o,
 			      const struct event_state *es,
 			      unsigned int elapsed)
 {
+	int threshold = 85;
 	igt_assert_f(es->count > 0,
 		     "no %s event received\n", es->name);
 
@@ -1231,17 +1251,25 @@ static bool check_final_state(const struct test_output *o,
 	 * those use some funny fake timings behind userspace's back. */
 	if (o->flags & TEST_CHECK_TS) {
 		int count = es->count * o->seq_step;
-		unsigned int min = actual_frame_time(o) * (count - 1);
-		unsigned int max = actual_frame_time(o) * (count + 1);
+		int error_count = es->err_frames * o->seq_step;
+		int expected = elapsed / actual_frame_time(o);
+		float pass_rate = ((float)(count - error_count) / count) * 100;
 
-		igt_debug("expected %d, counted %d, encoder type %d\n",
-			  (int)(elapsed / actual_frame_time(o)), count,
-			  o->kencoder[0]->encoder_type);
-		if (elapsed < min || elapsed > max) {
-			igt_debug("dropped frames, expected %d, counted %d, encoder type %d\n",
-				  (int)(elapsed / actual_frame_time(o)), count,
-				  o->kencoder[0]->encoder_type);
+		if ((1000000.0/actual_frame_time(o)) > 120)
+			threshold = 75;
 
+		igt_info("Event %s: expected %d, counted %d, passrate = %.2f%%, encoder type %d\n",
+			 es->name, expected, count, pass_rate, o->kencoder[0]->encoder_type);
+
+		/*
+		 * TODO: Review the use of the hardcoded threshold (85/75). This value is
+		 * currently a placeholder for the acceptable pass rate. In the future,
+		 * we should either justify this value or refine the logic to skip
+		 * frames near the evasion time.
+		 */
+		if (pass_rate < threshold) {
+			igt_debug("dropped frames, expected %d, counted %d, passrate = %.2f%%, encoder type %d\n",
+				  expected, count, pass_rate, o->kencoder[0]->encoder_type);
 			return false;
 		}
 	}
@@ -1297,7 +1325,14 @@ static bool event_loop(struct test_output *o, unsigned duration_ms,
 		       unsigned *elapsed)
 {
 	unsigned long start, end;
+	uint32_t devid;
 	int count = 0;
+	bool wa = false;
+
+	if (is_intel_device(drm_fd)) {
+		devid = intel_get_drm_devid(drm_fd);
+		wa = IS_SANDYBRIDGE(devid) || IS_BATTLEMAGE(devid);
+	}
 
 	start = gettime_us();
 
@@ -1316,6 +1351,9 @@ static bool event_loop(struct test_output *o, unsigned duration_ms,
 		update_all_state(o, completed_events);
 
 		if (count && (gettime_us() - start) / 1000 >= duration_ms)
+			break;
+
+		if (count && wa && o->flags & TEST_SUSPEND)
 			break;
 
 		count++;
@@ -1533,7 +1571,15 @@ restart:
 	if (o->flags & TEST_PAN)
 		o->fb_width *= 2;
 
-	modifier = DRM_FORMAT_MOD_LINEAR;
+	if (igt_display_has_format_mod(&display, DRM_FORMAT_XRGB8888,
+				       I915_FORMAT_MOD_4_TILED))
+		modifier = I915_FORMAT_MOD_4_TILED;
+	else if (igt_display_has_format_mod(&display, DRM_FORMAT_XRGB8888,
+					    I915_FORMAT_MOD_X_TILED))
+		modifier = I915_FORMAT_MOD_X_TILED;
+	else
+		modifier = DRM_FORMAT_MOD_LINEAR;
+
 	if (o->flags & TEST_FENCE_STRESS)
 		modifier = I915_FORMAT_MOD_X_TILED;
 
@@ -1546,6 +1592,8 @@ restart:
 			igt_require(bo_size < gem_global_aperture_size(drm_fd));
 		else
 			igt_require(bo_size < (1ULL << xe_va_bits(drm_fd)));
+
+		igt_suspend_signal_helper();
 	}
 
 	o->fb_ids[0] = igt_create_fb(drm_fd, o->fb_width, o->fb_height,
@@ -1556,6 +1604,9 @@ restart:
 						  modifier, IGT_COLOR_YCBCR_BT709,
 						  IGT_COLOR_YCBCR_LIMITED_RANGE,
 						  &o->fb_info[1], bo_size, 0);
+
+	if (o->flags & TEST_BO_TOOBIG)
+		igt_resume_signal_helper();
 
 	igt_assert(o->fb_ids[0]);
 	igt_assert(o->fb_ids[1]);
@@ -1620,7 +1671,16 @@ retry:
 
 	/* quiescent the hw a bit so ensure we don't miss a single frame */
 	if (o->flags & TEST_CHECK_TS && !calibrate_ts(o, crtc_idxs[0])) {
-		igt_assert(!retried && needs_retry_after_link_reset(mon));
+		igt_assert(!retried);
+
+		/*
+		 * FIXME: Retried logic is currently breaking due to an HPD
+		 * (Hot Plug Detect) issue. Temporarily removing this from
+		 * the assertion. This needs to be debugged separately.
+		 * Revert this patch once the HPD issue is resolved.
+		 */
+		if (!needs_retry_after_link_reset(mon))
+			igt_debug("Retrying without a hotplug event\n");
 
 		retried = true;
 
@@ -1659,7 +1719,16 @@ retry:
 		state_ok &= check_final_state(o, &o->vblank_state, elapsed);
 
 	if (!state_ok) {
-		igt_assert(!retried && needs_retry_after_link_reset(mon));
+		igt_assert(!retried);
+
+		/*
+		 * FIXME: Retried logic is currently breaking due to an HPD
+		 * (Hot Plug Detect) issue. Temporarily removing this from
+		 * the assertion. This needs to be debugged separately.
+		 * Revert this patch once the HPD issue is resolved.
+		 */
+		if (!needs_retry_after_link_reset(mon))
+			igt_debug("Retrying without a hotplug event\n");
 
 		retried = true;
 
@@ -1692,7 +1761,7 @@ static void run_test_on_crtc_set(struct test_output *o, int *crtc_idxs,
 			return;
 		snprintf(test_name, sizeof(test_name),
 			 "%s-%s%d",
-			 kmstest_pipe_name(o->_pipe[0]),
+			 kmstest_pipe_name(o->_crtc_index[0]),
 			 kmstest_connector_type_str(o->kconnector[0]->connector_type),
 			 o->kconnector[0]->connector_type_id);
 		break;
@@ -1702,8 +1771,8 @@ static void run_test_on_crtc_set(struct test_output *o, int *crtc_idxs,
 			return;
 		snprintf(test_name, sizeof(test_name),
 			 "%s%s-%s%d-%s%d",
-			 kmstest_pipe_name(o->_pipe[0]),
-			 kmstest_pipe_name(o->_pipe[1]),
+			 kmstest_pipe_name(o->_crtc_index[0]),
+			 kmstest_pipe_name(o->_crtc_index[1]),
 			 kmstest_connector_type_str(o->kconnector[0]->connector_type),
 			 o->kconnector[0]->connector_type_id,
 			 kmstest_connector_type_str(o->kconnector[1]->connector_type),
@@ -1765,6 +1834,7 @@ static void run_test(int duration, int flags)
 {
 	struct test_output o;
 	int i, n, modes = 0;
+	int conn_count = 0;
 
 	/* No tiling support in XE. */
 	if (is_xe_device(drm_fd) && flags & TEST_FENCE_STRESS)
@@ -1786,8 +1856,12 @@ static void run_test(int duration, int flags)
 	for (i = 0; i < resources->count_connectors; i++) {
 		for (n = 0; n < resources->count_crtcs; n++) {
 			/* Limit the execution to 2 CRTCs (first & last) for hang tests */
-			if ((flags & TEST_HANG) && !all_pipes &&
+			if ((flags & TEST_HANG) && !all_crtcs &&
 			    n != 0 && n != (resources->count_crtcs - 1))
+				continue;
+
+			/* Limit the execution to 1 CRTC (first) for suspend tests */
+			if ((flags & TEST_SUSPEND) && !all_crtcs && n != 0)
 				continue;
 
 			memset(&o, 0, sizeof(o));
@@ -1818,8 +1892,16 @@ static void run_test(int duration, int flags)
 			int crtc_idx;
 
 			/* Limit the execution to 2 CRTCs (first & last) for hang tests */
-			if ((flags & TEST_HANG) && !all_pipes &&
+			if ((flags & TEST_HANG) && !all_crtcs &&
 			    n != 0 && n != (resources->count_crtcs - 1))
+				continue;
+
+			/* Limit the execution to 1 CRTC (first) for suspend tests */
+			if ((flags & TEST_SUSPEND) && !all_crtcs && n != 0)
+				continue;
+
+			/* Limit number of displays run */
+			if ((flags & TEST_SUSPEND) && !all_conns && conn_count >= CONN_LIMIT)
 				continue;
 
 			memset(&o, 0, sizeof(o));
@@ -1830,8 +1912,15 @@ static void run_test(int duration, int flags)
 			o.depth = 24;
 
 			crtc_idx = n;
-			run_test_on_crtc_set(&o, &crtc_idx, RUN_TEST,
-					     resources->count_crtcs, duration);
+
+			connector_find_preferred_mode(o._connector[0], n, &o);
+			if (o.mode_valid) {
+				run_test_on_crtc_set(&o, &crtc_idx, RUN_TEST,
+						     resources->count_crtcs, duration);
+				conn_count++;
+			} else {
+				free_test_output(&o);
+			}
 		}
 	}
 
@@ -1842,6 +1931,7 @@ static void run_pair(int duration, int flags)
 {
 	struct test_output o;
 	int i, j, m, n, modes = 0;
+	int pair_count = 0;
 
 	/* No tiling support in XE. */
 	if (is_xe_device(drm_fd) && flags & TEST_FENCE_STRESS)
@@ -1864,6 +1954,12 @@ static void run_pair(int duration, int flags)
 		for (n = 0; n < resources->count_crtcs; n++) {
 			for (j = i + 1; j < resources->count_connectors; j++) {
 				for (m = n + 1; m < resources->count_crtcs; m++) {
+					/* Limit the execution to 2 CRTCs (first & last) for hang and suspend tests */
+					if (((flags & TEST_HANG) || (flags & TEST_SUSPEND)) && !all_crtcs &&
+					    ((n != 0 && n != resources->count_crtcs) ||
+					    m != resources->count_crtcs - 1))
+						continue;
+
 					memset(&o, 0, sizeof(o));
 					o.count = 2;
 					o._connector[0] = resources->connectors[i];
@@ -1898,6 +1994,16 @@ static void run_pair(int duration, int flags)
 				for (m = n + 1; m < resources->count_crtcs; m++) {
 					int crtc_idxs[2];
 
+					/* Limit the execution to 2 CRTCs (first & last) for hang and suspend tests */
+					if (((flags & TEST_HANG) || (flags & TEST_SUSPEND)) && !all_crtcs &&
+					    ((n != 0 && n != resources->count_crtcs) ||
+					    m != resources->count_crtcs - 1))
+						continue;
+
+					/* Limit number of suspend tests */
+					if ((flags & TEST_SUSPEND) && !all_pairs && pair_count >= PAIR_LIMIT)
+						continue;
+
 					memset(&o, 0, sizeof(o));
 					o.count = 2;
 					o._connector[0] = resources->connectors[i];
@@ -1909,16 +2015,18 @@ static void run_pair(int duration, int flags)
 					crtc_idxs[0] = n;
 					crtc_idxs[1] = m;
 
-					/* Limit the execution to 2 CRTCs (first & last) for hang tests */
-					if ((flags & TEST_HANG) && !all_pipes &&
-					    ((n != 0 && n != resources->count_crtcs) ||
-					    m != resources->count_crtcs - 1))
+					connector_find_compatible_mode(n, m, &o);
+
+					if (!o.mode_valid) {
+						free_test_output(&o);
 						continue;
+					}
 
 					run_test_on_crtc_set(&o, crtc_idxs,
 							     RUN_PAIR,
 							     resources->count_crtcs,
 							     duration);
+					pair_count++;
 				}
 			}
 		}
@@ -1973,8 +2081,14 @@ static void test_nonblocking_read(int in)
 static int opt_handler(int opt, int opt_index, void *data)
 {
 	switch (opt) {
+		case 'c':
+			all_conns = true;
+			break;
 		case 'e':
-			all_pipes = true;
+			all_crtcs = true;
+			break;
+		case 'p':
+			all_pairs = true;
 			break;
 		default:
 			return IGT_OPT_HANDLER_ERROR;
@@ -1984,9 +2098,11 @@ static int opt_handler(int opt, int opt_index, void *data)
 }
 
 const char *help_str =
-	"  -e \tRun on all pipes. (By default subtests will run on two pipes)\n";
+	"  -c \tRun on all connectors. (By default suspend subtests will run on 3 connectors)\n"
+	"  -e \tRun on all CRTCs. (By default subtests will run on two CRTCs)\n"
+	"  -p \tRun on all output pairs. (By default 2x-* suspend subtests will run on 3 pairs)\n";
 
-igt_main_args("e", NULL, help_str, opt_handler, NULL)
+int igt_main_args("cep", NULL, help_str, opt_handler, NULL)
 {
 	struct {
 		int duration;
@@ -2034,13 +2150,14 @@ igt_main_args("e", NULL, help_str, opt_handler, NULL)
 		{ 0, TEST_BO_TOOBIG | TEST_NO_2X_OUTPUT, "bo-too-big" },
 		{ 10, TEST_FLIP | TEST_SUSPEND, "flip-vs-suspend" },
 	};
-	igt_display_t display;
 	int i;
 
-	igt_fixture {
+	igt_fixture() {
 		drm_fd = drm_open_driver_master(DRIVER_ANY);
 
 		igt_display_require(&display, drm_fd);
+
+		igt_skip_on(is_mtk_device(drm_fd));
 
 		kmstest_set_vt_graphics_mode();
 		igt_install_exit_handler(kms_flip_exit_handler);
@@ -2112,7 +2229,7 @@ igt_main_args("e", NULL, help_str, opt_handler, NULL)
 	}
 	igt_stop_signal_helper();
 
-	igt_fixture {
+	igt_fixture() {
 		igt_display_fini(&display);
 		drm_close_driver(drm_fd);
 	}

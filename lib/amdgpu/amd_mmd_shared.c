@@ -2,8 +2,48 @@
 /* Copyright 2023 Advanced Micro Devices, Inc.
  * Copyright 2014 Advanced Micro Devices, Inc.
  */
-
 #include "amd_mmd_shared.h"
+
+/*
+ * Static state for sched_mask cleanup when subtests abort out of the
+ * per-ring loop before reaching the normal restore path.
+ */
+static char sched_mask_sysfs[256];
+static long sched_mask_saved;
+static bool sched_mask_dirty;
+static bool sched_mask_handler_installed;
+
+static void sched_mask_exit_handler(int sig)
+{
+	char cmd[1024];
+
+	(void)sig;
+
+	if (!sched_mask_dirty)
+		return;
+
+	sched_mask_dirty = false;
+	snprintf(cmd, sizeof(cmd) - 1, "sudo echo  0x%lx > %s",
+		 sched_mask_saved, sched_mask_sysfs);
+	system(cmd);
+}
+
+static void sched_mask_arm(const char *sysfs, long mask)
+{
+	/* Restore stale state first if a prior subtest exited abnormally. */
+	if (sched_mask_dirty)
+		sched_mask_exit_handler(0);
+
+	strncpy(sched_mask_sysfs, sysfs, sizeof(sched_mask_sysfs) - 1);
+	sched_mask_sysfs[sizeof(sched_mask_sysfs) - 1] = '\0';
+	sched_mask_saved = mask;
+	sched_mask_dirty = true;
+
+	if (!sched_mask_handler_installed) {
+		igt_install_exit_handler(sched_mask_exit_handler);
+		sched_mask_handler_installed = true;
+	}
+}
 
 bool
 is_gfx_pipe_removed(uint32_t family_id, uint32_t chip_id, uint32_t chip_rev)
@@ -161,9 +201,29 @@ submit(amdgpu_device_handle device_handle, struct mmd_context *context,
 	struct amdgpu_cs_fence fence_status = {0};
 	uint32_t expired;
 	int r;
+	
+	unsigned int padded_ndw = ndw;
+
+	/*
+	* VCN JPEG (VCN 4.0.5+) requires IB size aligned to 16 DW.
+	* We pad using a 2-DW NOP packet, so the initial ndw must be even.
+	*/
+	if (ip == AMDGPU_HW_IP_VCN_JPEG) {
+        /* IB capacity in DW (IB_SIZE is in bytes, divide by 4) */
+		unsigned int ib_dw_capacity = IB_SIZE / 4;
+		igt_assert_eq(padded_ndw & 1, 0);
+
+        while (padded_ndw & 0xF) {
+			igt_assert(padded_ndw + 2 <= ib_dw_capacity);
+
+            /* 2-DW NOP packet */
+            context->ib_cpu[padded_ndw++] = 0x60000000;
+            context->ib_cpu[padded_ndw++] = 0x00000000;
+        }
+	}
 
 	ib_info.ib_mc_address = context->ib_mc_address;
-	ib_info.size = ndw;
+	ib_info.size = padded_ndw;
 
 	ibs_request.ip_type = ip;
 
@@ -195,52 +255,38 @@ int
 mm_queue_test_helper(amdgpu_device_handle device_handle, struct mmd_shared_context *context,
 		mm_test_callback callback, int err_type, const struct pci_addr *pci)
 {
-	int r;
-	FILE *fp;
+	int r = 0;
 	char cmd[1024];
-	char buffer[128];
 	long sched_mask = 0;
 	long mask = 0;
 	uint32_t ring_id;
-	char sysfs[125];
+	char sysfs[256];
 
 	if (!callback)
 		return -1;
 
-	// test is only supported on VCN version >= 4
-	if (context->ip_type == AMD_IP_VCN_UNIFIED)
-		snprintf(sysfs, sizeof(sysfs) - 1, "/sys/kernel/debug/dri/%04x:%02x:%02x.%01x/amdgpu_vcn_sched_mask",
-				pci->domain, pci->bus, pci->device, pci->function);
-	else if (context->ip_type == AMD_IP_VCN_JPEG)
-		snprintf(sysfs, sizeof(sysfs) - 1, "/sys/kernel/debug/dri/%04x:%02x:%02x.%01x/amdgpu_jpeg_sched_mask",
-				pci->domain, pci->bus, pci->device, pci->function);
-
-	snprintf(cmd, sizeof(cmd) - 1, "sudo cat %s", sysfs);
-	r = access(sysfs, R_OK);
-	if (!r) {
-		fp = popen(cmd, "r");
-		if (fp == NULL) {
-			igt_skip("read the sysfs failed: %s\n", sysfs);
-			return -1;
-		}
-
-		if (fgets(buffer, 128, fp) != NULL)
-			sched_mask = strtol(buffer, NULL, 16);
-		pclose(fp);
-	} else
+	if (is_spx_mode(pci)) {
+		sched_mask = amdgpu_get_ip_schedule_mask(pci, (enum amd_ip_block_type)context->ip_type, sysfs);
+	} else {
 		sched_mask = 1;
+	}
+
+	if (sched_mask > 1)
+		sched_mask_arm(sysfs, sched_mask);
 
 	mask = sched_mask;
 	for (ring_id = 0;  mask > 0; ring_id++) {
 		/* check sched is ready is on the ring. */
-		if (mask & 1) {
+		if (sched_mask > 1) {
 			igt_info(" Testing on queue %d\n", ring_id);
 			snprintf(cmd, sizeof(cmd) - 1, "sudo echo  0x%x > %s", 0x1 << ring_id, sysfs);
 			r = system(cmd);
 			igt_assert_eq(r, 0);
-			if (callback(device_handle, context, err_type))
-				break;
 		}
+
+		if (callback(device_handle, context, err_type))
+			break;
+
 		mask = mask >> 1;
 	}
 
@@ -249,6 +295,7 @@ mm_queue_test_helper(amdgpu_device_handle device_handle, struct mmd_shared_conte
 		snprintf(cmd, sizeof(cmd) - 1, "sudo echo  0x%lx > %s", sched_mask, sysfs);
 		r = system(cmd);
 		igt_assert_eq(r, 0);
+		sched_mask_dirty = false;
 	}
 	return r;
 }

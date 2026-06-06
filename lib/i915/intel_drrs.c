@@ -12,20 +12,19 @@
 
 /**
  * intel_is_drrs_supported:
- * @device: fd of the device
- * @pipe: Display pipe
+ * @crtc: CRTC
  *
- * Check if DRRS is supported on given pipe.
+ * Check if DRRS is supported on given CRTC.
  *
  * Returns:
  * true if DRRS is supported and false otherwise.
  */
-bool intel_is_drrs_supported(int device, enum pipe pipe)
+bool intel_is_drrs_supported(igt_crtc_t *crtc)
 {
 	char buf[256];
 	int dir;
 
-	dir = igt_debugfs_pipe_dir(device, pipe, O_DIRECTORY);
+	dir = igt_crtc_debugfs_dir(crtc);
 	igt_require_fd(dir);
 	igt_debugfs_simple_read(dir, "i915_drrs_status", buf, sizeof(buf));
 	close(dir);
@@ -56,7 +55,7 @@ bool intel_output_has_drrs(int device, igt_output_t *output)
 	return strstr(buf, "seamless");
 }
 
-static void drrs_set(int device, enum pipe pipe, unsigned int val)
+static void drrs_set(int device, int crtc_index, unsigned int val)
 {
 	char buf[2];
 	int dir, ret;
@@ -64,7 +63,7 @@ static void drrs_set(int device, enum pipe pipe, unsigned int val)
 	igt_debug("Manually %sabling DRRS. %u\n", val ? "en" : "dis", val);
 	snprintf(buf, sizeof(buf), "%d", val);
 
-	dir = igt_debugfs_pipe_dir(device, pipe, O_DIRECTORY);
+	dir = igt_debugfs_crtc_dir(device, crtc_index);
 	igt_require_fd(dir);
 	ret = igt_sysfs_write(dir, "i915_drrs_ctl", buf, sizeof(buf) - 1);
 	close(dir);
@@ -80,50 +79,53 @@ static void drrs_set(int device, enum pipe pipe, unsigned int val)
 
 /**
  * intel_drrs_enable:
- * @device: fd of the device
- * @pipe: Display pipe
+ * @crtc: CRTC
  *
- * Enable DRRS on given pipe
+ * Enable DRRS on given CRTC.
  *
  * Returns:
  * none
  */
-void intel_drrs_enable(int device, enum pipe pipe)
+void intel_drrs_enable(igt_crtc_t *crtc)
 {
-	drrs_set(device, pipe, 1);
+	drrs_set(crtc->display->drm_fd, crtc->crtc_index, 1);
 }
 
 /**
  * intel_drrs_disable:
- * @device: fd of the device
- * @pipe: Display pipe
+ * @crtc: CRTC
  *
- * Disable DRRS on given pipe
+ * Disable DRRS on given CRTC.
  *
  * Returns:
  * none
  */
-void intel_drrs_disable(int device, enum pipe pipe)
+void intel_drrs_disable(igt_crtc_t *crtc)
 {
-	drrs_set(device, pipe, 0);
+	drrs_set(crtc->display->drm_fd, crtc->crtc_index, 0);
+}
+
+/* FIXME: Remove this and its users. */
+void intel_drrs_disable_crtc_index(int device, int crtc_index)
+{
+	drrs_set(device, crtc_index, 0);
 }
 
 /**
  * intel_is_drrs_inactive:
- * @device: fd of the device
- * @pipe: Display pipe
+ * @crtc: CRTC
  *
- * Check if drrs is inactive on given pipe
+ * Check if drrs is inactive on given CRTC.
  *
  * Returns:
  * true if inactive and false otherwise
  */
-bool intel_is_drrs_inactive(int device, enum pipe pipe)
+bool intel_is_drrs_inactive(igt_crtc_t *crtc)
 {
 	char buf[256];
 	int dir;
 
-	dir = igt_debugfs_pipe_dir(device, pipe, O_DIRECTORY);
+	dir = igt_crtc_debugfs_dir(crtc);
 	igt_require_fd(dir);
 	igt_debugfs_simple_read(dir, "i915_drrs_status", buf, sizeof(buf));
 	close(dir);

@@ -24,9 +24,9 @@
 #include "lib/amdgpu/amd_memory.h"
 #include "lib/amdgpu/amd_command_submission.h"
 #include "lib/amdgpu/amd_deadlock_helpers.h"
-#include "lib/amdgpu/amd_dispatch.h"
+#include "lib/amdgpu/compute_utils/amd_dispatch.h"
 #include "lib/amdgpu/amdgpu_asic_addr.h"
-
+#include "lib/amdgpu/amd_utils.h"
 
 #define NUM_CHILD_PROCESSES 4
 
@@ -264,6 +264,7 @@ is_dispatch_shader_test(unsigned int err, char error_str[128], bool *is_dispatch
 		{ CMD_STREAM_EXEC_SUCCESS,                   false, "CMD_STREAM_EXEC_SUCCESS" },
 		{ CMD_STREAM_EXEC_INVALID_OPCODE,            false, "CMD_STREAM_EXEC_INVALID_OPCODE" },
 		{ CMD_STREAM_EXEC_INVALID_PACKET_LENGTH,     false, "CMD_STREAM_EXEC_INVALID_PACKET_LENGTH" },
+		{ CMD_STREAM_EXEC_INVALID_PACKET_LENGTH_OVERSIZE, false, "CMD_STREAM_EXEC_INVALID_PACKET_LENGTH_OVERSIZE" },
 		{ CMD_STREAM_EXEC_INVALID_PACKET_EOP_QUEUE,  false, "CMD_STREAM_EXEC_INVALID_PACKET_EOP_QUEUE" },
 		{ CMD_STREAM_TRANS_BAD_REG_ADDRESS,          false, "CMD_STREAM_TRANS_BAD_REG_ADDRESS" },
 		{ CMD_STREAM_TRANS_BAD_MEM_ADDRESS,          false, "CMD_STREAM_TRANS_BAD_MEM_ADDRESS" },
@@ -504,6 +505,44 @@ is_queue_reset_tests_enable(const struct amdgpu_gpu_info *gpu_info, uint32_t ver
 	return enable;
 }
 
+/**
+ * is_sub_test_queue_reset_enable - check whether a subtest should run on this ASIC
+ * @gpu_info: GPU information from amdgpu_query_gpu_info
+ * @it: dynamic_test entry whose exclude_filter[] is checked
+ *
+ * Returns true if the subtest should run, false if the current ASIC matches
+ * one of the exclude filters and the subtest must be skipped.
+ */
+static bool
+is_sub_test_queue_reset_enable(const struct amdgpu_gpu_info *gpu_info,
+		const struct dynamic_test *it)
+{
+	int i;
+	bool enable = true;
+	int chip_id;
+	char error_str[128];
+	bool is_dispatch;
+
+	for (i = 0; i < _MAX_NUM_ASIC_ID_EXCLUDE_FILTER; i++) {
+		if (gpu_info->family_id == it->exclude_filter[i].family_id) {
+			chip_id = gpu_info->chip_external_rev - gpu_info->chip_rev;
+			if (chip_id >= it->exclude_filter[i].chip_id_begin &&
+			    chip_id < it->exclude_filter[i].chip_id_end) {
+				enable = false;
+				is_dispatch_shader_test(it->test, error_str, &is_dispatch);
+				igt_info("PID %d SKIP subtest %s family_id 0x%x chip_id 0x%x range [0x%x, 0x%x) excluded\n",
+					 getpid(), error_str,
+					 gpu_info->family_id, chip_id,
+					 it->exclude_filter[i].chip_id_begin,
+					 it->exclude_filter[i].chip_id_end);
+				break;
+			}
+		}
+	}
+
+	return enable;
+}
+
 static int
 amdgpu_write_linear(amdgpu_device_handle device, amdgpu_context_handle context_handle,
 		const struct amdgpu_ip_block_version *ip_block,
@@ -512,6 +551,7 @@ amdgpu_write_linear(amdgpu_device_handle device, amdgpu_context_handle context_h
 	const int pm4_dw = 256;
 	struct amdgpu_ring_context *ring_context;
 	int write_length, expect_failure;
+	int oversize_dw;
 	int r;
 
 	ring_context = calloc(1, sizeof(*ring_context));
@@ -531,7 +571,9 @@ amdgpu_write_linear(amdgpu_device_handle device, amdgpu_context_handle context_h
 	}
 	/* setup parameters */
 	ring_context->write_length =  write_length;
-	ring_context->pm4 = calloc(pm4_dw, sizeof(*ring_context->pm4));
+	/* Allocate enough for OVERSIZE case: write_length*2 data + header DWORDs */
+	oversize_dw = ring_context->write_length * 2 + 16;
+	ring_context->pm4 = calloc(oversize_dw > pm4_dw ? oversize_dw : pm4_dw, sizeof(*ring_context->pm4));
 	ring_context->pm4_size = pm4_dw;
 	ring_context->res_cnt = 1;
 	ring_context->ring_id = job->ring_id;
@@ -629,7 +671,7 @@ run_monitor_thread(amdgpu_device_handle device, struct shmbuf *sh_mem,
 						set_reset_state(sh_mem, true, QUEUE_RESET_SET_BIT);
 						break;
 					} else {
-						if (error_code != -ECANCELED && error_code == -ETIME) {
+						if (error_code != -ECANCELED && error_code != -ETIME) {
 							set_reset_state(sh_mem, true, GPU_RESET_END_FAILURE_SET_BIT);
 							break;
 						} else {
@@ -722,7 +764,7 @@ run_test_child(amdgpu_device_handle device, struct shmbuf *sh_mem,
 
 		if (is_dispatch) {
 			ret = amdgpu_memcpy_dispatch_test(device, local_context, job.ip, job.ring_id, 0,version,
-					job.error, &err_codes);
+					job.error, &err_codes, false);
 		} else {
 			ret = amdgpu_write_linear(device, local_context,
 					ip_block_test, &job, &err_codes);
@@ -1100,7 +1142,7 @@ get_num_of_tests(struct dynamic_test *arr_err, enum amd_ip_block_type *ip_tests,
 	return cnt;
 }
 
-igt_main
+int igt_main()
 {
 	char cmdline[2048];
 	int argc = 0;
@@ -1135,7 +1177,12 @@ igt_main
 	struct dynamic_test arr_err[] = {
 			{CMD_STREAM_EXEC_INVALID_PACKET_LENGTH, "CMD_STREAM_EXEC_INVALID_PACKET_LENGTH",
 				"Stressful-and-multiple-cs-of-bad and good length-operations-using-multiple-processes",
-				{}, {-ECANCELED, -ECANCELED, -ECANCELED }, true},
+				{ {FAMILY_AI, 0x32, 0xFF} },
+				{-ECANCELED, -ECANCELED, -ECANCELED }, true},
+			{CMD_STREAM_EXEC_INVALID_PACKET_LENGTH_OVERSIZE, "CMD_STREAM_EXEC_INVALID_PACKET_LENGTH_OVERSIZE",
+				"Stressful-and-multiple-cs-of-bad and good length-operations-using-multiple-processes",
+				{ {FAMILY_AI, 0x32, 0xFF} },
+				{-ECANCELED, -ECANCELED, -ECANCELED }, true},
 			{CMD_STREAM_EXEC_INVALID_OPCODE, "CMD_STREAM_EXEC_INVALID_OPCODE",
 				"Stressful-and-multiple-cs-of-bad and good opcode-operations-using-multiple-processes",
 				{}, {-ECANCELED, -ECANCELED, -ECANCELED }, true },
@@ -1162,10 +1209,11 @@ igt_main
 
 	int const_num_of_tests;
 
-	igt_fixture {
+	igt_fixture() {
 		uint32_t major, minor;
 		int err;
 
+		log_total_time(true, igt_test_name());
 		posix_spawn_file_actions_init(&action);
 
 		if (!get_command_line(cmdline, &argc, &argv, &path))
@@ -1238,7 +1286,8 @@ igt_main
 			igt_subtest_with_dynamic_f("amdgpu-%s-%s", ip_tests[i] == AMD_IP_COMPUTE ? "COMPUTE":
 					ip_tests[i] == AMD_IP_GFX ? "GFX" : "SDMA", it->name) {
 				reset = AMDGPU_RESET_TYPE_PER_QUEUE;
-				if (arr_cap[ip_tests[i]] && is_reset_enable(ip_tests[i], reset, &pci) &&
+				if (arr_cap[ip_tests[i]] && is_sub_test_queue_reset_enable(&gpu_info, it) &&
+				    is_reset_enable(ip_tests[i], reset, &pci) &&
 						get_next_rings(&ring_id_good, &ring_id_bad, info[0].available_rings,
 						info[i].available_rings, ip_background != ip_tests[i], &ring_id_job_good, &ring_id_job_bad)) {
 					igt_dynamic_f("amdgpu-%s-ring-good-%d-bad-%d-%s", it->name, ring_id_job_good, ring_id_job_bad,
@@ -1255,7 +1304,7 @@ igt_main
 	if (sh_mem && (!sh_mem->sub_test_is_existed))
 		set_next_test_to_skip(sh_mem);
 
-	igt_fixture {
+	igt_fixture() {
 		if (process == PROCESS_TEST)
 			waitpid(test_child, &testExitMethod, 0);
 		waitpid(pid_background, &backgrounExitMethod, 0);
@@ -1265,5 +1314,6 @@ igt_main
 		posix_spawn_file_actions_destroy(&action);
 
 		free_command_line(argc, argv, path);
+		log_total_time(false, igt_test_name());
 	}
 }

@@ -118,6 +118,11 @@ static bool __is_device(int fd, const char *expect)
 	return strcmp(expect, name) == 0;
 }
 
+bool is_vkms_device(int fd)
+{
+	return __is_device(fd, "vkms");
+}
+
 bool is_amdgpu_device(int fd)
 {
 	return __is_device(fd, "amdgpu");
@@ -220,9 +225,12 @@ static const struct module {
 	{ DRIVER_INTEL, "i915", modprobe_i915 },
 	{ DRIVER_MSM, "msm" },
 	{ DRIVER_PANFROST, "panfrost" },
+	{ DRIVER_PANTHOR, "panthor" },
 	{ DRIVER_V3D, "v3d" },
 	{ DRIVER_VC4, "vc4" },
 	{ DRIVER_VGEM, "vgem" },
+	{ DRIVER_VIRTIO, "virtio_gpu" },
+	{ DRIVER_VKMS, "vkms" },
 	{ DRIVER_VMWGFX, "vmwgfx" },
 	{ DRIVER_XE, "xe" },
 	{}
@@ -276,30 +284,14 @@ unsigned int drm_get_chipset(int fd)
 
 static const char *chipset_to_str(int chipset)
 {
-	switch (chipset) {
-	case DRIVER_INTEL:
+	if (chipset == DRIVER_INTEL)
 		return "intel";
-	case DRIVER_V3D:
-		return "v3d";
-	case DRIVER_VC4:
-		return "vc4";
-	case DRIVER_VGEM:
-		return "vgem";
-	case DRIVER_AMDGPU:
-		return "amdgpu";
-	case DRIVER_PANFROST:
-		return "panfrost";
-	case DRIVER_MSM:
-		return "msm";
-	case DRIVER_XE:
-		return "xe";
-	case DRIVER_VMWGFX:
-		return "vmwgfx";
-	case DRIVER_ANY:
-		return "any";
-	default:
-		return "other";
-	}
+
+	for (int i = 0, end = ARRAY_SIZE(modules); i < end; i++)
+		if (modules[i].bit == chipset)
+			return modules[i].module;
+
+	return chipset == DRIVER_ANY ? "any" : "other";
 }
 
 
@@ -338,6 +330,8 @@ static void log_opened_device_path(const char *device_path)
  * A special case is the use of the IGT_FORCE_DRIVER environment variable. In
  * such case, even if opened device is compatible with given @chipset flag, the
  * function returns error if forced driver is not compatible with @chipset.
+ * In case of DRIVER_ANY in @chipset, it is treated as compatible with forced
+ * name, even when driver was excluded by ANY or is not listed in known drivers.
  *
  * Returns: DRM file descriptor or -1 on error
  */
@@ -355,19 +349,30 @@ int __drm_open_device(const char *name, unsigned int chipset)
 	if (__get_drm_device_name(fd, dev_name, sizeof(dev_name) - 1) == -1)
 		goto err;
 
+	/*
+	 * When using forced driver with DRIVER_ANY honor any driver name,
+	 * also those excluded from DRIVER_ANY or those that are not listed
+	 * in known modules.
+	 */
 	forced = forced_driver();
-	if (forced && chipset == DRIVER_ANY && strcmp(forced, dev_name)) {
-		igt_debug("Expected driver \"%s\" but got \"%s\"\n",
+	if (forced && chipset == DRIVER_ANY) {
+		if (strcmp(forced, dev_name)) {
+			igt_debug("Expected driver \"%s\" but got \"%s\"\n",
 				  forced, dev_name);
-		goto err;
+			goto err;
+		} else {
+			goto opened;
+		}
 	}
 
 	modulename_to_chipset(dev_name, &chip);
 
-	if ((chipset & chip) == chip) {
-		log_opened_device_path(name);
-		return fd;
-	}
+	if ((chipset & chip) != chip)
+		goto err;
+
+opened:
+	log_opened_device_path(name);
+	return fd;
 
 err:
 	close(fd);
@@ -970,4 +975,22 @@ void igt_require_vc4(int fd)
 void igt_require_xe(int fd)
 {
 	igt_require(is_xe_device(fd));
+}
+
+void igt_require_vkms(void)
+{
+	/*
+	 * Since VKMS can create and destroy virtual drivers at will, instead
+	 * look to make sure the driver is installed.
+	 */
+	struct stat s = {};
+	int ret;
+	const char *vkms_module_dir = "/sys/module/vkms";
+
+	ret = stat(vkms_module_dir, &s);
+
+	igt_require_f(ret == 0, "VKMS stat of %s returned %d (%s)\n",
+		      vkms_module_dir, ret, strerror(ret));
+	igt_require_f(S_ISDIR(s.st_mode),
+		      "VKMS stat of %s was not a directory\n", vkms_module_dir);
 }

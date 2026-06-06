@@ -177,7 +177,7 @@ typedef struct {
 	int drm_fd;
 	igt_display_t display;
 	igt_output_t *output;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	enum test_flags flags;
 	igt_plane_t *plane;
 	igt_pipe_crc_t *pipe_crc;
@@ -812,7 +812,7 @@ static struct igt_fb *get_fb(data_t *data, u64 modifier, double r, double g,
 		fb = get_fb(data, modifier, r, g, b, width, height,
 			    data->format);
 
-		igt_xe2_blit_with_dst_pat(fb, temp_fb, intel_get_pat_idx_wt(fb->fd));
+		igt_xe2_blit_with_dst_pat(fb, temp_fb, intel_get_pat_idx_uc_comp(fb->fd));
 		access_flat_ccs_surface(fb, true);
 		return fb;
 
@@ -1039,7 +1039,8 @@ static bool try_config(data_t *data, enum test_fb_flags fb_flags,
 }
 
 static int test_ccs(data_t *data)
-{	int valid_tests = 0;
+{
+	int valid_tests = 0;
 	igt_crc_t crc, ref_crc;
 	enum test_fb_flags fb_flags = 0;
 
@@ -1052,7 +1053,7 @@ static int test_ccs(data_t *data)
 		 IGT_FORMAT_ARGS(data->format), IGT_MODIFIER_ARGS(data->ccs_modifier));
 
 	if (data->flags & TEST_CRC) {
-		data->pipe_crc = igt_pipe_crc_new(data->drm_fd, data->pipe,
+		data->pipe_crc = igt_crtc_crc_new(data->crtc,
 						  IGT_PIPE_CRC_SOURCE_AUTO);
 
 		if (try_config(data, fb_flags | FB_COMPRESSED, &ref_crc) &&
@@ -1125,9 +1126,10 @@ static bool valid_modifier_test(u64 modifier, const enum test_flags flags)
 
 static void test_output(data_t *data, const int testnum)
 {
+	igt_crtc_t *crtc;
 	uint16_t dev_id;
 
-	igt_fixture
+	igt_fixture()
 		dev_id = intel_get_drm_devid(data->drm_fd);
 
 	data->flags = tests[testnum].flags;
@@ -1150,14 +1152,18 @@ static void test_output(data_t *data, const int testnum)
 					      "Older than Xe2 platform needed.\n");
 			}
 
-			for_each_pipe_with_valid_output(&data->display, data->pipe, data->output) {
+			for_each_crtc_with_valid_output(&data->display, crtc,
+							data->output) {
+				data->crtc = crtc;
 				igt_display_reset(&data->display);
 
-				igt_output_set_pipe(data->output, data->pipe);
+				igt_output_set_crtc(data->output,
+						    crtc);
 				if (!intel_pipe_output_combo_valid(&data->display))
 					continue;
 
-				igt_dynamic_f("pipe-%s-%s", kmstest_pipe_name(data->pipe),
+				igt_dynamic_f("pipe-%s-%s",
+							    igt_crtc_name(crtc),
 							    data->output->name) {
 					int valid_tests = 0;
 
@@ -1165,9 +1171,10 @@ static void test_output(data_t *data, const int testnum)
 						igt_info("Testing with seed %d\n", data->seed);
 
 					if (data->flags & TEST_ALL_PLANES) {
-						igt_display_require_output_on_pipe(&data->display, data->pipe);
+						igt_display_require_output_on_crtc(crtc);
 
-						for_each_plane_on_pipe(&data->display, data->pipe, data->plane) {
+						for_each_plane_on_crtc(crtc,
+								       data->plane) {
 							if (skip_plane(data, data->plane))
 								continue;
 
@@ -1185,13 +1192,13 @@ static void test_output(data_t *data, const int testnum)
 					igt_require_f(valid_tests > 0,
 						      "no valid tests for %s on pipe %s\n",
 						      ccs_modifiers[i].str,
-						      kmstest_pipe_name(data->pipe));
+						      igt_crtc_name(crtc));
 				}
 			}
 		}
 	}
 
-	igt_fixture
+	igt_fixture()
 		data->plane = NULL;
 }
 
@@ -1225,9 +1232,9 @@ static const char *help_str =
 "  -r\t\tOn suspend test do full hibernate with reboot\n"
 ;
 
-igt_main_args("csr:", NULL, help_str, opt_handler, &data)
+int igt_main_args("csr:", NULL, help_str, opt_handler, &data)
 {
-	igt_fixture {
+	igt_fixture() {
 		data.drm_fd = drm_open_driver_master(DRIVER_INTEL | DRIVER_XE);
 
 		igt_require(intel_display_ver(intel_get_drm_devid(data.drm_fd)) >= 9);
@@ -1249,7 +1256,7 @@ igt_main_args("csr:", NULL, help_str, opt_handler, &data)
 	for (int c = 0; c < ARRAY_SIZE(tests); c++)
 		test_output(&data, c);
 
-	igt_fixture {
+	igt_fixture() {
 		igt_display_commit2(&data.display, data.commit);
 		for (int i = 0; i < data.fb_list_length; i++)
 			igt_remove_fb(data.drm_fd, &data.fb_list[i].fb);

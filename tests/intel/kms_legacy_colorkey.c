@@ -44,7 +44,7 @@ IGT_TEST_DESCRIPTION("Check that the legacy set colorkey ioctl only works on spr
 
 static int drm_fd;
 static igt_display_t display;
-static int p;
+static igt_crtc_t *crtc;
 static igt_plane_t *plane;
 static uint32_t max_id;
 
@@ -58,16 +58,17 @@ static void test_plane(uint32_t plane_id, int expected_ret)
 				   sizeof(ckey)) == expected_ret);
 }
 
-igt_main
+int igt_main()
 {
-	igt_fixture {
+	igt_fixture() {
 		drm_fd = drm_open_driver_master(DRIVER_INTEL);
 
 		kmstest_set_vt_graphics_mode();
 
 		igt_display_require(&display, drm_fd);
-		for_each_pipe(&display, p) {
-			for_each_plane_on_pipe(&display, p, plane) {
+		for_each_crtc(&display, crtc) {
+			for_each_plane_on_crtc(crtc,
+					       plane) {
 				max_id = max(max_id, plane->drm_plane->plane_id);
 			}
 		}
@@ -77,9 +78,10 @@ igt_main
 	igt_describe("Test to check the legacy set colorkey ioctl "
 		     "only works for sprite planes.\n");
 	igt_subtest_with_dynamic("basic") {
-		for_each_pipe(&display, p) {
-			igt_dynamic_f("pipe-%s", kmstest_pipe_name(p)) {
-				for_each_plane_on_pipe(&display, p, plane) {
+		for_each_crtc(&display, crtc) {
+			igt_dynamic_f("pipe-%s", igt_crtc_name(crtc)) {
+				for_each_plane_on_crtc(crtc,
+						       plane) {
 					bool is_valid = (plane->type == DRM_PLANE_TYPE_PRIMARY ||
 							 plane->type == DRM_PLANE_TYPE_CURSOR);
 
@@ -100,7 +102,7 @@ igt_main
 			test_plane(max_id + 1, -ENOENT);
 	}
 
-	igt_fixture {
+	igt_fixture() {
 		igt_display_fini(&display);
 		drm_close_driver(drm_fd);
 	}

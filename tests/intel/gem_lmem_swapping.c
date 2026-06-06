@@ -9,7 +9,10 @@
 #include "i915/intel_memory_region.h"
 #include "igt.h"
 #include "igt_kmod.h"
+#include "runnercomms.h"
 #include <unistd.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +22,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/syslog.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include "drm.h"
@@ -649,16 +653,53 @@ static void leak(uint64_t alloc)
 	}
 }
 
+static sigjmp_buf sigbus_jmp;
+
+static void sigbus_handler(int sig, siginfo_t *si, void *ctx)
+{
+	siglongjmp(sigbus_jmp, 1);
+}
+
 static void gem_leak(int fd, uint64_t alloc)
 {
 	uint32_t handle = gem_create(fd, alloc);
 	void *buf;
 
 	buf = gem_mmap_offset__fixed(fd, handle, 0, PAGE_SIZE, PROT_WRITE);
-	memset(buf, 0, PAGE_SIZE);
+	if (!igt_debug_on_f(sigsetjmp(sigbus_jmp, 1), "PID %d: SIGBUS caught\n", getpid()))
+		memset(buf, 0, PAGE_SIZE);
 	munmap(buf, PAGE_SIZE);
 
 	gem_madvise(fd, handle, I915_MADV_DONTNEED);
+}
+
+static int printk = -1;
+static char log_levels[4];
+
+static void printk_exit_handler(int sig)
+{
+	char msg[80] = {};
+	int len;
+
+	if (printk < 0)
+		return;
+
+	len = strlen(log_levels);
+	if (!len)
+		snprintf(msg, sizeof(msg), "%s\n",
+			 "no defaults saved, unable to restore /proc/sys/kernel/printk");
+	else if (write(printk, log_levels, len) != len)
+		snprintf(msg, sizeof(msg),
+			 "restoring /proc/sys/kernel/printk defaults failed, errno: %d\n",
+			 errno);
+	close(printk);
+
+	if (*msg) {
+		log_to_runner_sig_safe(msg, strlen(msg));
+		abort();
+	}
+
+	printk = -1;
 }
 
 static int *lmem_done;
@@ -676,8 +717,9 @@ static void test_smem_oom(int i915,
 		igt_get_total_swap_mb();
 	const unsigned int alloc = 256 * 1024 * 1024;
 	const unsigned int num_alloc = 1 + smem_size / (alloc >> 20);
-	struct igt_helper_process smem_proc = {};
+	struct igt_helper_process smem_loop[2] = {};
 	unsigned int n;
+	int lmem_err;
 
 	lmem_done = mmap(0, sizeof(*lmem_done), PROT_WRITE,
 			 MAP_SHARED | MAP_ANON, -1, 0);
@@ -702,18 +744,45 @@ static void test_smem_oom(int i915,
 		drm_close_driver(fd);
 	}
 
-	/* smem memory hog process, respawn till the lmem process completes */
-	while (!READ_ONCE(*lmem_done)) {
-		igt_fork_helper(&smem_proc) {
-			igt_fork(child, 1) {
+	/* smem memory hog processes, respawn till the lmem process completes */
+	igt_fork_helper(&smem_loop[0]) {
+		while (!READ_ONCE(*lmem_done)) {
+			struct igt_helper_process smem_proc = {};
+
+			igt_fork_helper(&smem_proc) {
 				for (int pass = 0; pass < num_alloc; pass++) {
 					if (READ_ONCE(*lmem_done))
 						break;
 					leak(alloc);
 				}
 			}
-			igt_fork(child, 1) {
+			/*
+			 * Wait for grand-child process to finish or be
+			 * killed by the oom killer, don't call
+			 * igt_waitchildren because of the noise
+			 */
+			igt_wait_helper(&smem_proc);
+		}
+	}
+	igt_fork_helper(&smem_loop[1]) {
+		while (!READ_ONCE(*lmem_done)) {
+			struct igt_helper_process smem_proc = {};
+
+			igt_fork_helper(&smem_proc) {
+				struct sigaction sa = {
+					.sa_sigaction = sigbus_handler,
+					.sa_flags = SA_SIGINFO | SA_NODEFER,
+				};
 				int fd = drm_reopen_driver(i915);
+
+				sigemptyset(&sa.sa_mask);
+
+				/*
+				 * This helper process is allowed to ignore
+				 * SIGBUS signals and continue, no need to
+				 * restore default SIGBUS handler ever.
+				 */
+				sigaction(SIGBUS, &sa, NULL);
 
 				for (int pass = 0; pass < num_alloc; pass++) {
 					if (READ_ONCE(*lmem_done))
@@ -722,19 +791,22 @@ static void test_smem_oom(int i915,
 				}
 				drm_close_driver(fd);
 			}
-			/*
-			 * Wait for grand-child processes to finish or be
-			 * killed by the oom killer, don't call
-			 * igt_waitchildren because of the noise
-			 */
-			for (n = 0; n < 2; n++)
-				wait(NULL);
+			igt_wait_helper(&smem_proc);
 		}
-		igt_wait_helper(&smem_proc);
 	}
+
+	/* Reap exit status of the lmem process but don't fail before cleanup */
+	lmem_err = __igt_waitchildren();
+
+	/* Make sure SMEM helpers stop even when the LMEM process gets killed */
+	if (lmem_err)
+		(*lmem_done)++;
 	munmap(lmem_done, sizeof(*lmem_done));
-	/* Reap exit status of the lmem process */
-	igt_waitchildren();
+
+	for (n = 0; n < 2; n++)
+		igt_wait_helper(&smem_loop[n]);
+
+	igt_assert_eq(lmem_err, 0);
 }
 
 #define dynamic_lmem_subtest(reg, regs, subtest_name...) \
@@ -765,7 +837,7 @@ struct option long_options[] = {
 	{ 0, 0, 0, 0 }
 };
 
-igt_main_args("", long_options, help_str, opt_handler, NULL)
+int igt_main_args("", long_options, help_str, opt_handler, NULL)
 {
 	struct drm_i915_query_memory_regions *regions;
 	struct drm_i915_memory_region_info *region;
@@ -798,7 +870,7 @@ igt_main_args("", long_options, help_str, opt_handler, NULL)
 	const intel_ctx_t *ctx;
 	int i915 = -1;
 
-	igt_fixture {
+	igt_fixture() {
 		struct intel_execution_engine2 *e;
 		char *tmp;
 
@@ -852,10 +924,65 @@ igt_main_args("", long_options, help_str, opt_handler, NULL)
 	}
 
 	igt_describe("Exercise local memory swapping during exhausting system memory");
-	dynamic_lmem_subtest(region, regions, "smem-oom")
-		test_smem_oom(i915, ctx, region);
+	igt_subtest_with_dynamic("smem-oom") {
+		int console_log_level, default_log_level;
+		unsigned int fd, i = 0;
+		FILE *stream = NULL;
 
-	igt_fixture {
+		/*
+		 * This subtest can result in oom-killer being triggered, which
+		 * then dumps a call trace from a process that triggered it.
+		 * If that happens to be a process that executes drm or i915
+		 * functions then the call trace dump contains lines recognized
+		 * by igt_runner as warnings and a dmesg-warn result is
+		 * reported.  To avoid false failure reports, relax kernel
+		 * default log level to INFO for those lines to be ignored by
+		 * igt_runner in piglit mode, at an expense of call traces from
+		 * potential real issues not contributing to the igt_runner
+		 * reported result.  Since those call traces are still available
+		 * to developers, only displayed with relaxed severity, that
+		 * shouldn't hurt as long as igt_runner still abandons further
+		 * execution and reports an abort result on a kernel taint.
+		 */
+		fd = open("/proc/sys/kernel/printk", O_RDWR);
+		if (!igt_debug_on(fd < 0))
+			stream = fdopen(fd, "r+");
+
+		if (igt_debug_on(!stream))
+			close(fd);
+		else
+			i = fscanf(stream, "%d %d", &console_log_level, &default_log_level);
+
+		if (igt_debug_on(i != 2) || igt_debug_on(default_log_level >= LOG_INFO))
+			i = 0;
+		else
+			i = snprintf(log_levels, sizeof(log_levels), "%d %d",
+				     console_log_level, default_log_level);
+
+		if (!igt_debug_on(i != 3))
+			printk = dup(fd);
+
+		if (!igt_debug_on(printk < 0)) {
+			igt_install_exit_handler(printk_exit_handler);
+
+			rewind(stream);
+			igt_debug_on(fprintf(stream, "%d %d", console_log_level, LOG_INFO) != 3);
+		}
+
+		if (stream)
+			igt_debug_on(fclose(stream) == EOF);
+
+		for (i = 0; i < regions->num_regions; i++) {
+			region = &regions->regions[i];
+			if (region->region.memory_class == I915_MEMORY_CLASS_DEVICE)
+				igt_dynamic_f("lmem%u", region->region.memory_instance)
+					test_smem_oom(i915, ctx, region);
+		}
+
+		printk_exit_handler(0);
+	}
+
+	igt_fixture() {
 		intel_allocator_multiprocess_stop();
 		intel_ctx_destroy(i915, ctx);
 		free(regions);

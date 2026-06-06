@@ -66,7 +66,7 @@ typedef struct {
 	igt_display_t display;
 	uint32_t devid;
 	igt_output_t *output;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	struct igt_fb fb_primary;
 	struct igt_fb fb_plane[2];
 	struct {
@@ -87,12 +87,10 @@ get_lowres_mode(int drmfd, igt_output_t *output,
 {
 	const drmModeModeInfo *mode;
 	const drmModeModeInfo *min;
-	int j;
 
         /* search for lowest mode */
         min = mode_default;
-	for (j = 0; j < output->config.connector->count_modes; j++) {
-		mode = &output->config.connector->modes[j];
+	for_each_connector_mode(output, mode) {
 		if (mode->vdisplay < min->vdisplay)
 			min = mode;
 	}
@@ -273,7 +271,8 @@ test_planes_on_pipe(data_t *data, uint64_t modifier)
 	igt_plane_t *plane;
 	unsigned tested = 0;
 
-	for_each_plane_on_pipe(&data->display, data->pipe, plane)
+	for_each_plane_on_crtc(data->crtc,
+			       plane)
 		tested += test_planes_on_pipe_with_output(data, plane, modifier);
 
 	igt_assert(tested > 0);
@@ -283,33 +282,37 @@ static void test_cleanup(data_t *data)
 {
 	igt_pipe_crc_free(data->pipe_crc);
 
-	igt_output_set_pipe(data->output, PIPE_NONE);
+	igt_output_set_crtc(data->output, NULL);
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
 }
 
 static void run_test(data_t *data, uint64_t modifier)
 {
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	igt_output_t *output;
 
 	if(!igt_display_has_format_mod(&data->display, DRM_FORMAT_XRGB8888, modifier))
 		return;
 
-	for_each_pipe(&data->display, pipe) {
-		for_each_valid_output_on_pipe(&data->display, pipe, output) {
-			data->pipe = pipe;
+	for_each_crtc(&data->display, crtc) {
+		for_each_valid_output_on_crtc(&data->display,
+					      crtc,
+					      output) {
+			data->crtc = crtc;
 			data->output = output;
 
 			igt_display_reset(&data->display);
-			igt_output_set_pipe(data->output, data->pipe);
+			igt_output_set_crtc(data->output,
+					    data->crtc);
 
 			if (!intel_pipe_output_combo_valid(&data->display))
 				continue;
 
-			data->pipe_crc = igt_pipe_crc_new(data->drm_fd, data->pipe,
+			data->pipe_crc = igt_crtc_crc_new(data->crtc,
 							  IGT_PIPE_CRC_SOURCE_AUTO);
 
-			igt_dynamic_f("pipe-%s-%s", kmstest_pipe_name(pipe), data->output->name)
+			igt_dynamic_f("pipe-%s-%s", igt_crtc_name(crtc),
+				      data->output->name)
 				test_planes_on_pipe(data, modifier);
 
 			test_cleanup(data);
@@ -338,11 +341,11 @@ static const struct {
 	},
 };
 
-igt_main
+int igt_main()
 {
 	data_t data = {};
 
-	igt_fixture {
+	igt_fixture() {
 		data.drm_fd = drm_open_driver_master(DRIVER_ANY);
 		data.devid = is_intel_device(data.drm_fd) ?
 			intel_get_drm_devid(data.drm_fd) : 0;
@@ -363,7 +366,7 @@ igt_main
 			run_test(&data, subtests[i].modifier);
 	}
 
-	igt_fixture {
+	igt_fixture() {
 		igt_display_fini(&data.display);
 		drm_close_driver(data.drm_fd);
 	}

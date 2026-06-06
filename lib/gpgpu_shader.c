@@ -11,6 +11,8 @@
 #include "ioctl_wrappers.h"
 #include "gpgpu_shader.h"
 #include "gpu_cmds.h"
+#include "xe/xe_query.h"
+#include "xe/xe_util.h"
 
 struct label_entry {
 	uint32_t id;
@@ -74,18 +76,7 @@ static uint32_t fill_sip(struct intel_bb *ibb,
 			 const uint32_t sip[][4],
 			 const size_t size)
 {
-	uint32_t *sip_dst;
-	uint32_t offset;
-
-	intel_bb_ptr_align(ibb, 16);
-	sip_dst = intel_bb_ptr(ibb);
-	offset = intel_bb_offset(ibb);
-
-	memcpy(sip_dst, sip, size);
-
-	intel_bb_ptr_add(ibb, size);
-
-	return offset;
+	return intel_bb_copy_data(ibb, sip, size, 16);
 }
 
 static void emit_sip(struct intel_bb *ibb, const uint64_t offset)
@@ -116,6 +107,7 @@ __xelp_gpgpu_execfunc(struct intel_bb *ibb,
 							      4 * shdr->size);
 	idd = intel_bb_ptr_get(ibb, interface_descriptor);
 	idd->desc2.illegal_opcode_exception_enable = shdr->illegal_opcode_exception_enable;
+	idd->desc6.num_threads_in_tg = shdr->num_threads_in_tg;
 
 	if (sip && sip->size)
 		sip_offset = fill_sip(ibb, sip->instr, 4 * sip->size);
@@ -130,7 +122,7 @@ __xelp_gpgpu_execfunc(struct intel_bb *ibb,
 
 	gen9_emit_state_base_address(ibb);
 
-	xelp_emit_vfe_state(ibb, THREADS, GEN8_GPGPU_URB_ENTRIES,
+	xelp_emit_vfe_state(ibb, xe_query_eu_thread_count(ibb->fd, 0), GEN8_GPGPU_URB_ENTRIES,
 			    GPGPU_URB_SIZE, GPGPU_CURBE_SIZE, true);
 
 	gen7_emit_interface_descriptor_load(ibb, interface_descriptor);
@@ -148,14 +140,16 @@ __xelp_gpgpu_execfunc(struct intel_bb *ibb,
 		      engine | I915_EXEC_NO_RELOC, false);
 }
 
-static void
-fill_inline_data(uint32_t *inline_data, uint64_t target_offset, struct intel_buf *target)
+void
+fill_inline_data(uint32_t *inline_data, uint64_t target_offset, struct intel_buf *target,
+		 uint32_t x_dim)
 {
 	igt_assert(target->surface[0].stride == intel_buf_width(target) * target->bpp/8);
 	*inline_data++ = lower_32_bits(target_offset);
 	*inline_data++ = upper_32_bits(target_offset);
 	*inline_data++ = target->surface[0].stride;
 	*inline_data++ = intel_buf_height(target);
+	*inline_data++ = x_dim;
 }
 
 static void
@@ -178,6 +172,7 @@ __xehp_gpgpu_execfunc(struct intel_bb *ibb,
 	xehp_fill_interface_descriptor(ibb, target, shdr->instr,
 				       4 * shdr->size, &idd);
 	idd.desc2.illegal_opcode_exception_enable = shdr->illegal_opcode_exception_enable;
+	idd.desc5.num_threads_in_tg = shdr->num_threads_in_tg;
 
 	if (shdr->vrt != VRT_DISABLED)
 		idd.desc2.registers_per_thread = shdr->vrt;
@@ -195,7 +190,7 @@ __xehp_gpgpu_execfunc(struct intel_bb *ibb,
 	xehp_emit_state_base_address(ibb);
 	xehp_emit_state_compute_mode(ibb, shdr->vrt != VRT_DISABLED);
 	xehp_emit_state_binding_table_pool_alloc(ibb);
-	xehp_emit_cfe_state(ibb, THREADS);
+	xehp_emit_cfe_state(ibb, xe_query_eu_thread_count(ibb->fd, 0));
 
 	if (sip_offset)
 		emit_sip(ibb, sip_offset);
@@ -203,7 +198,7 @@ __xehp_gpgpu_execfunc(struct intel_bb *ibb,
 	/* Inline data is at 31th/32th dword of COMPUTE_WALKER, BSpec: 67028 */
 	inline_data = intel_bb_ptr(ibb) + 4 * (shdr->gen_ver < 2000 ? 31 : 32);
 	xehp_emit_compute_walk(ibb, 0, 0, x_dim * 16, y_dim, &idd, 0x0);
-	fill_inline_data(inline_data, CANONICAL(target->addr.offset), target);
+	fill_inline_data(inline_data, CANONICAL(target->addr.offset), target, x_dim);
 
 	intel_bb_out(ibb, MI_BATCH_BUFFER_END);
 	intel_bb_ptr_align(ibb, 32);
@@ -211,6 +206,63 @@ __xehp_gpgpu_execfunc(struct intel_bb *ibb,
 	engine = explicit_engine ? ring : I915_EXEC_DEFAULT;
 	intel_bb_exec(ibb, intel_bb_offset(ibb),
 		      engine | I915_EXEC_NO_RELOC, false);
+}
+
+static void
+__xe3p_gpgpu_execfunc(struct intel_bb *ibb,
+		      struct intel_buf *target,
+		      unsigned int x_dim, unsigned int y_dim,
+		      struct gpgpu_shader *shdr,
+		      struct gpgpu_shader *sip,
+		      uint64_t ring, bool explicit_engine)
+{
+	struct xe3p_interface_descriptor_data idd;
+	uint32_t sip_offset, *inline_data;
+	uint64_t engine;
+
+	intel_bb_add_intel_buf(ibb, target, true);
+	intel_bb_ptr_set(ibb, BATCH_STATE_SPLIT);
+	xe3p_fill_interface_descriptor(ibb, target, shdr->instr,
+				       4 * shdr->size, &idd);
+	idd.dw02.illegal_opcode_exception_enable = shdr->illegal_opcode_exception_enable;
+	if (sip && sip->size)
+		sip_offset = fill_sip(ibb, sip->instr, 4 * sip->size);
+	else
+		sip_offset = 0;
+
+	intel_bb_ptr_set(ibb, 0);
+
+	intel_bb_out(ibb, GEN7_PIPELINE_SELECT | GEN9_PIPELINE_SELECTION_MASK |
+		     PIPELINE_SELECT_GPGPU);
+	xe3p_emit_state_base_address(ibb);
+	xehp_emit_state_compute_mode(ibb, shdr->vrt != VRT_DISABLED);
+
+	if (sip_offset) {
+		struct drm_i915_gem_exec_object2 *object =
+			intel_bb_find_object(ibb, ibb->handle);
+		uint64_t ppgtt_bb_addr, sip_addr;
+
+		igt_assert(object);
+
+		/* get base batch buffer address. */
+		ppgtt_bb_addr = object->offset;
+
+		sip_addr = xe_canonical_va(ibb->fd, ppgtt_bb_addr + sip_offset);
+		emit_sip(ibb, sip_addr);
+	}
+
+	/* Inline data is at 32th dword of COMPUTE_WALKER_2 */
+	inline_data = intel_bb_ptr(ibb) + 4 * 32;
+	/* Pass a value of "SIMD_SIZE(16) * x_dim" as the argument for width */
+	xe3p_emit_compute_walk2(ibb, 0, 0, x_dim * 16, y_dim, &idd, x_dim * y_dim, NULL);
+	fill_inline_data(inline_data, xe_canonical_va(ibb->fd, target->addr.offset), target, x_dim);
+
+	intel_bb_out(ibb, MI_BATCH_BUFFER_END);
+	intel_bb_ptr_align(ibb, 32);
+
+	engine = explicit_engine ? ring : I915_EXEC_DEFAULT;
+
+	intel_bb_exec(ibb, engine | I915_EXEC_NO_RELOC, false, true);
 }
 
 static void gpgpu_alloc_gpu_addr(struct intel_bb *ibb, struct intel_buf *target)
@@ -252,7 +304,10 @@ void gpgpu_shader_exec(struct intel_bb *ibb,
 	if (target->addr.offset == INTEL_BUF_INVALID_ADDRESS)
 		gpgpu_alloc_gpu_addr(ibb, target);
 
-	if (shdr->gen_ver >= 1250)
+	if (shdr->gen_ver >= 3500)
+		__xe3p_gpgpu_execfunc(ibb, target, x_dim, y_dim, shdr, sip,
+				      ring, explicit_engine);
+	else if (shdr->gen_ver >= 1250)
 		__xehp_gpgpu_execfunc(ibb, target, x_dim, y_dim, shdr, sip,
 				      ring, explicit_engine);
 	else
@@ -279,6 +334,10 @@ struct gpgpu_shader *gpgpu_shader_create(int fd)
 	shdr->max_size = 16 * 4;
 	shdr->code = malloc(4 * shdr->max_size);
 	shdr->labels = igt_map_create(igt_map_hash_32, igt_map_equal_32);
+	shdr->num_threads_in_tg = 1;
+	shdr->large_grf_mode = false;
+	shdr->simd_size = 16;  /* Default SIMD size */
+	shdr->hw_local_id_generation = false;
 	shdr->vrt = VRT_DISABLED;
 	igt_assert(shdr->code);
 
@@ -330,6 +389,136 @@ void gpgpu_shader_set_vrt(struct gpgpu_shader *shdr, enum gpgpu_shader_vrt_modes
 	shdr->vrt = vrt;
 }
 
+struct max_threads_config {
+	bool large_grf_mode;
+	uint32_t simd_size;
+	bool hw_local_id_generation;
+	uint32_t max_threads;
+};
+
+static uint32_t compute_max_threads_in_tg_xe2(bool large_grf_mode,
+					      uint32_t simd_size,
+					      bool hw_local_id_generation)
+{
+	/* BSpec: 56590 */
+	static const struct max_threads_config configs[] = {
+		/* large_grf_mode, simd_size, hw_local_id_gen, max_threads */
+		{ true,  16, false, 32 },
+		{ true,  16, true,  32 },
+		{ true,  32, false, 32 },
+		{ true,  32, true,  32 },
+		{ false, 16, false, 64 },
+		{ false, 16, true,  64 },
+		{ false, 32, false, 64 },
+		{ false, 32, true,  32 },
+	};
+
+	for (int i = 0; i < ARRAY_SIZE(configs); i++) {
+		if (configs[i].large_grf_mode == large_grf_mode &&
+		    configs[i].simd_size == simd_size &&
+		    configs[i].hw_local_id_generation == hw_local_id_generation)
+			return configs[i].max_threads;
+	}
+
+	igt_warn("Unsupported configuration: large_grf=%d, simd=%d, hw_local_id=%d\n",
+		 large_grf_mode, simd_size, hw_local_id_generation);
+	return 1;
+}
+
+struct vrt_max_threads_config {
+	enum gpgpu_shader_vrt_modes register_size;
+	uint32_t simd_size;
+	bool hw_local_id_generation;
+	uint32_t max_threads;
+};
+
+static uint32_t compute_max_threads_in_tg_xe3(enum gpgpu_shader_vrt_modes register_size,
+					      uint32_t simd_size,
+					      bool hw_local_id_generation)
+{
+	/* BSpec: 56590 */
+	static const struct vrt_max_threads_config configs[] = {
+		/* register_size, simd_size, hw_local_id_gen, max_threads */
+		/* Reg-size <= 128: SIMD16 always allows 64 threads */
+		{ VRT_32,  16, false, 64 },
+		{ VRT_32,  16, true,  64 },
+		{ VRT_64,  16, false, 64 },
+		{ VRT_64,  16, true,  64 },
+		{ VRT_96,  16, false, 64 },
+		{ VRT_96,  16, true,  64 },
+		{ VRT_128, 16, false, 64 },
+		{ VRT_128, 16, true,  64 },
+		/* Reg-size <= 128: */
+		{ VRT_32,  32, false, 64 },
+		{ VRT_32,  32, true,  32 },
+		{ VRT_64,  32, false, 64 },
+		{ VRT_64,  32, true,  32 },
+		{ VRT_96,  32, false, 64 },
+		{ VRT_96,  32, true,  32 },
+		{ VRT_128, 32, false, 64 },
+		{ VRT_128, 32, true,  32 },
+		/* Reg-size 160 */
+		{ VRT_160, 16, false, 48 },
+		{ VRT_160, 16, true,  48 },
+		{ VRT_160, 32, false, 48 },
+		{ VRT_160, 32, true,  32 },
+		/* Reg-size 192 */
+		{ VRT_192, 16, false, 40 },
+		{ VRT_192, 16, true,  40 },
+		{ VRT_192, 32, false, 40 },
+		{ VRT_192, 32, true,  32 },
+		/* Reg-size 256 */
+		{ VRT_256, 16, false, 32 },
+		{ VRT_256, 16, true,  32 },
+		{ VRT_256, 32, false, 32 },
+		{ VRT_256, 32, true,  32 },
+	};
+
+	for (int i = 0; i < ARRAY_SIZE(configs); i++) {
+		if (configs[i].register_size == register_size &&
+		    configs[i].simd_size == simd_size &&
+		    configs[i].hw_local_id_generation == hw_local_id_generation)
+			return configs[i].max_threads;
+	}
+
+	igt_warn("Unsupported configuration: register_size=%d, simd=%d, hw_local_id=%d\n",
+		 register_size, simd_size, hw_local_id_generation);
+	return 1;
+}
+
+/**
+ * gpgpu__shader_get_max_threads_in_tg:
+ * @shdr: shader to query
+ *
+ * Returns the maximum number of threads in thread group for the given shader
+ * based on its current configuration (VRT mode, SIMD size, etc.) and Xe version.
+ *
+ * Returns: maximum number of threads in thread group
+ */
+uint32_t gpgpu_shader__get_max_threads_in_tg(struct gpgpu_shader *shdr)
+{
+	enum gpgpu_shader_vrt_modes register_size = shdr->vrt;
+
+	/* Not implemented for Xe platforms  */
+	if (shdr->gen_ver < 2000)
+		return 1;
+
+	/* Xe2 platforms */
+	if (shdr->gen_ver < 3000) {
+		return compute_max_threads_in_tg_xe2(shdr->large_grf_mode,
+						     shdr->simd_size,
+						     shdr->hw_local_id_generation);
+	}
+
+	/* Xe3 platforms */
+	if (shdr->vrt == VRT_DISABLED) {
+		/* BSpec: 60258 */
+		register_size = shdr->large_grf_mode ? VRT_256 : VRT_128;
+	}
+	return compute_max_threads_in_tg_xe3(register_size, shdr->simd_size,
+					     shdr->hw_local_id_generation);
+}
+
 /**
  * gpgpu_shader__breakpoint_on:
  * @shdr: shader to create breakpoint in
@@ -363,9 +552,9 @@ void gpgpu_shader__breakpoint(struct gpgpu_shader *shdr)
  */
 void gpgpu_shader__wait(struct gpgpu_shader *shdr)
 {
-	emit_iga64_code(shdr, sync_host, "	\n\
-(W)	sync.host	        null		\n\
-	");
+	emit_iga64_code(shdr, sync_host, R"(
+(W)	sync.host	        null
+	)");
 }
 
 /**
@@ -376,9 +565,9 @@ void gpgpu_shader__wait(struct gpgpu_shader *shdr)
  */
 void gpgpu_shader__nop(struct gpgpu_shader *shdr)
 {
-	emit_iga64_code(shdr, nop, "	\n\
-(W)	nop				\n\
-	");
+	emit_iga64_code(shdr, nop, R"(
+(W)	nop
+	)");
 }
 
 /**
@@ -390,19 +579,23 @@ void gpgpu_shader__nop(struct gpgpu_shader *shdr)
 void gpgpu_shader__eot(struct gpgpu_shader *shdr)
 {
 	if (shdr->vrt == VRT_96)
-		emit_iga64_code(shdr, eot_vrt, "				\n\
-(W)	mov (8|M0)               r80.0<1>:ud  r0.0<8;8,1>:ud			\n\
-(W)	send.gtwy (8|M0)         null r80 src1_null     0 0x02000000 {EOT}	\n\
-		");
+		emit_iga64_code(shdr, eot_vrt, R"(
+(W)	mov (8|M0)               r80.0<1>:ud  r0.0<8;8,1>:ud
+(W)	send.gtwy (8|M0)         null r80 src1_null     0 0x02000000 {EOT}
+		)");
 	else
-		emit_iga64_code(shdr, eot, "					\n\
-(W)	mov (8|M0)               r112.0<1>:ud  r0.0<8;8,1>:ud			\n\
-#if GEN_VER < 1250								\n\
-(W)	send.ts (16|M0)          null r112 null 0x10000000 0x02000010 {EOT,@1}	\n\
-#else										\n\
-(W)	send.gtwy (8|M0)         null r112 src1_null     0 0x02000000 {EOT}	\n\
-#endif										\n\
-		");
+		emit_iga64_code(shdr, eot, R"(
+(W)	mov (8|M0)               r112.0<1>:ud  r0.0<8;8,1>:ud
+#if GEN_VER < 1250
+(W)	send.ts (16|M0)          null r112 null 0x10000000 0x02000010 {EOT,@1}
+
+#elif GEN_VER <= 3000
+(W)	send.gtwy (8|M0)         null r112 src1_null     0 0x02000000 {EOT}
+
+#else
+(W)	sendg.gtwy (1|M0)        null     r0:1  null:0  0x0 {EOT}
+#endif
+		)");
 }
 
 /**
@@ -458,10 +651,10 @@ void gpgpu_shader__jump(struct gpgpu_shader *shdr, int label_id)
 {
 	size_t shader_size;
 
-	shader_size = emit_iga64_code(shdr, jump, "	\n\
-L0:							\n\
-(W)	jmpi        L0					\n\
-	");
+	shader_size = emit_iga64_code(shdr, jump, R"(
+L0:
+(W)	jmpi        L0
+	)");
 
 	__patch_indexed_jump(shdr, label_id, shader_size);
 }
@@ -481,15 +674,15 @@ void gpgpu_shader__jump_neq(struct gpgpu_shader *shdr, int label_id,
 {
 	uint32_t size;
 
-	size = emit_iga64_code(shdr, jump_dw_neq, "					\n\
-L0:											\n\
-		SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 4)				\n\
-(W)		LOAD_SPACE_DW(r31, r30)							\n\
-	// clear the flag register							\n\
-(W)		mov (1|M0)               f0.0<1>:ud    0x0:ud				\n\
-(W)		cmp (1|M0)    (ne)f0.0   null<1>:ud     r31.0<0;1,0>:ud   ARG(1):ud	\n\
-(W&f0.0)	jmpi                     L0						\n\
-	", y_offset, value);
+	size = emit_iga64_code(shdr, jump_dw_neq, R"(
+L0:
+		SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 4)
+(W)		LOAD_SPACE_DW(r31, r30)
+	// clear the flag register
+(W)		mov (1|M0)               f0.0<1>:ud    0x0:ud
+(W)		cmp (1|M0)    (ne)f0.0   null<1>:ud     r31.0<0;1,0>:ud   ARG(1):ud
+(W&f0.0)	jmpi                     L0
+	)", y_offset, value);
 
 	__patch_indexed_jump(shdr, label_id, size);
 }
@@ -506,10 +699,10 @@ L0:											\n\
  */
 void gpgpu_shader__loop_begin(struct gpgpu_shader *shdr, int label_id)
 {
-	emit_iga64_code(shdr, clear_r40, "		\n\
-L0:							\n\
-(W)	mov (1|M0)               r40:ud    0x0:ud	\n\
-	");
+	emit_iga64_code(shdr, clear_r40, R"(
+L0:
+(W)	mov (1|M0)               r40:ud    0x0:ud
+	)");
 
 	gpgpu_shader__label(shdr, label_id);
 }
@@ -526,13 +719,13 @@ void gpgpu_shader__loop_end(struct gpgpu_shader *shdr, int label_id, uint32_t it
 {
 	uint32_t size;
 
-	size = emit_iga64_code(shdr, inc_r40_jump_neq, "				\n\
-L0:											\n\
-(W)		add (1|M0)              r40:ud          r40.0<0;1,0>:ud 0x1:ud		\n\
-(W)		mov (1|M0)              f0.0<1>:ud      0x0:ud				\n\
-(W)		cmp (1|M0)    (ne)f0.0   null<1>:ud     r40.0<0;1,0>:ud   ARG(0):ud	\n\
-(W&f0.0)	jmpi                     L0						\n\
-	", iter);
+	size = emit_iga64_code(shdr, inc_r40_jump_neq, R"(
+L0:
+(W)		add (1|M0)              r40:ud          r40.0<0;1,0>:ud 0x1:ud
+(W)		mov (1|M0)              f0.0<1>:ud      0x0:ud
+(W)		cmp (1|M0)    (ne)f0.0   null<1>:ud     r40.0<0;1,0>:ud   ARG(0):ud
+(W&f0.0)	jmpi                     L0
+	)", iter);
 
 	__patch_indexed_jump(shdr, label_id, size);
 }
@@ -548,15 +741,15 @@ L0:											\n\
 void gpgpu_shader__common_target_write(struct gpgpu_shader *shdr,
 				       uint32_t y_offset, const uint32_t value[4])
 {
-	emit_iga64_code(shdr, common_target_write, "				\n\
-(W)	mov (16|M0)		r31.0<1>:ud	0x0:ud				\n\
-(W)	mov (1|M0)		r31.0<1>:ud	ARG(1):ud			\n\
-(W)	mov (1|M0)		r31.1<1>:ud	ARG(2):ud			\n\
-(W)	mov (1|M0)		r31.2<1>:ud	ARG(3):ud			\n\
-(W)	mov (1|M0)		r31.3<1>:ud	ARG(4):ud			\n\
-	SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 16)				\n\
-(W)	STORE_SPACE_DW(r30, r31)						\n\
-	", y_offset, value[0], value[1], value[2], value[3]);
+	emit_iga64_code(shdr, common_target_write, R"(
+(W)	mov (16|M0)		r31.0<1>:ud	0x0:ud
+(W)	mov (1|M0)		r31.0<1>:ud	ARG(1):ud
+(W)	mov (1|M0)		r31.1<1>:ud	ARG(2):ud
+(W)	mov (1|M0)		r31.2<1>:ud	ARG(3):ud
+(W)	mov (1|M0)		r31.3<1>:ud	ARG(4):ud
+	SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 16)
+(W)	STORE_SPACE_DW(r30, r31)
+	)", y_offset, value[0], value[1], value[2], value[3]);
 }
 
 /**
@@ -585,12 +778,12 @@ void gpgpu_shader__common_target_write_u32(struct gpgpu_shader *shdr,
  */
 void gpgpu_shader__write_aip(struct gpgpu_shader *shdr, uint32_t y_offset)
 {
-	emit_iga64_code(shdr, media_block_write_aip, "				\n\
-	// Payload								\n\
-(W)	mov (1|M0)               r5.0<1>:ud    cr0.2:ud				\n\
-	SET_THREAD_SPACE_ADDR(r4, 0, ARG(0):ud, 4)				\n\
-(W)	STORE_SPACE_DW(r4, r5)							\n\
-	", y_offset);
+	emit_iga64_code(shdr, media_block_write_aip, R"(
+	// Payload
+(W)	mov (1|M0)               r5.0<1>:ud    cr0.2:ud
+	SET_THREAD_SPACE_ADDR(r4, 0, ARG(0):ud, 4)
+(W)	STORE_SPACE_DW(r4, r5)
+	)", y_offset);
 }
 
 /**
@@ -602,9 +795,9 @@ void gpgpu_shader__write_aip(struct gpgpu_shader *shdr, uint32_t y_offset)
  */
 void gpgpu_shader__increase_aip(struct gpgpu_shader *shdr, uint32_t value)
 {
-	emit_iga64_code(shdr, write_aip, "					\n\
-(W)	add (1|M0)		cr0.2:ud	cr0.2:ud	ARG(0):ud	\n\
-	", value);
+	emit_iga64_code(shdr, write_aip, R"(
+(W)	add (1|M0)		cr0.2:ud	cr0.2:ud	ARG(0):ud
+	)", value);
 }
 
 /**
@@ -618,11 +811,11 @@ void gpgpu_shader__increase_aip(struct gpgpu_shader *shdr, uint32_t value)
 void gpgpu_shader__write_dword(struct gpgpu_shader *shdr, uint32_t value,
 			       uint32_t y_offset)
 {
-	emit_iga64_code(shdr, media_block_write, "		\n\
-(W)	mov (1)		r5.0<1>:ud    ARG(1):ud			\n\
-	SET_THREAD_SPACE_ADDR(r4, 0, ARG(0):ud, 4)		\n\
-(W)	STORE_SPACE_DW(r4, r5)					\n\
-	", y_offset, value);
+	emit_iga64_code(shdr, media_block_write, R"(
+(W)	mov (1)		r5.0<1>:ud    ARG(1):ud
+	SET_THREAD_SPACE_ADDR(r4, 0, ARG(0):ud, 4)
+(W)	STORE_SPACE_DW(r4, r5)
+	)", y_offset, value);
 }
 
 /**
@@ -634,9 +827,9 @@ void gpgpu_shader__write_dword(struct gpgpu_shader *shdr, uint32_t value,
  */
 void gpgpu_shader__clear_exception(struct gpgpu_shader *shdr, uint32_t value)
 {
-	emit_iga64_code(shdr, clear_exception, "		\n\
-(W)	and (1|M0) cr0.1<1>:ud cr0.1<0;1,0>:ud ARG(0):ud	\n\
-	", ~value);
+	emit_iga64_code(shdr, clear_exception, R"(
+(W)	and (1|M0) cr0.1<1>:ud cr0.1<0;1,0>:ud ARG(0):ud
+	)", ~value);
 }
 
 /**
@@ -648,9 +841,9 @@ void gpgpu_shader__clear_exception(struct gpgpu_shader *shdr, uint32_t value)
  */
 void gpgpu_shader__set_exception(struct gpgpu_shader *shdr, uint32_t value)
 {
-	emit_iga64_code(shdr, set_exception, "		\n\
-(W)	or (1|M0) cr0.1<1>:ud cr0.1<0;1,0>:ud ARG(0):ud	\n\
-	", value);
+	emit_iga64_code(shdr, set_exception, R"(
+(W)	or (1|M0) cr0.1<1>:ud cr0.1<0;1,0>:ud ARG(0):ud
+	)", value);
 }
 
 /**
@@ -669,15 +862,15 @@ void gpgpu_shader__set_exception(struct gpgpu_shader *shdr, uint32_t value)
 void gpgpu_shader__write_on_exception(struct gpgpu_shader *shdr, uint32_t value, uint32_t x_offset,
 				      uint32_t y_offset, uint32_t mask, uint32_t expected)
 {
-	emit_iga64_code(shdr, write_on_exception, "					\n\
-(W)	mov (1|M0)		r5.0<1>:ud	ARG(2):ud				\n\
-	SET_THREAD_SPACE_ADDR(r4, ARG(0), ARG(1):ud, 4)				\n\
-	// Check if masked exception is equal to provided value and write conditionally \n\
-(W)     and (1|M0)		r3.0<1>:ud     cr0.1<0;1,0>:ud ARG(3):ud		\n\
-(W)     mov (1|M0)		f0.0<1>:ud     0x0:ud					\n\
-(W)     cmp (1|M0) (eq)f0.0	null:ud        r3.0<0;1,0>:ud  ARG(4):ud		\n\
-(W&f0.0) STORE_SPACE_DW(r4, r5)								\n\
-	", 4 * x_offset, y_offset, value, mask, expected);
+	emit_iga64_code(shdr, write_on_exception, R"(
+(W)	mov (1|M0)		r5.0<1>:ud	ARG(2):ud
+	SET_THREAD_SPACE_ADDR(r4, ARG(0), ARG(1):ud, 4)
+	// Check if masked exception is equal to provided value and write conditionally
+(W)     and (1|M0)		r3.0<1>:ud     cr0.1<0;1,0>:ud ARG(3):ud
+(W)     mov (1|M0)		f0.0<1>:ud     0x0:ud
+(W)     cmp (1|M0) (eq)f0.0	null:ud        r3.0<0;1,0>:ud  ARG(4):ud
+(W&f0.0) STORE_SPACE_DW(r4, r5)
+	)", 4 * x_offset, y_offset, value, mask, expected);
 }
 
 /**
@@ -696,15 +889,15 @@ void gpgpu_shader__end_system_routine(struct gpgpu_shader *shdr,
 	 * when sip was invoked by a breakpoint
 	 */
 	if (breakpoint_suppress)
-		emit_iga64_code(shdr, breakpoint_suppress, "			\n\
-(W)	or  (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x8000:ud	\n\
-		");
+		emit_iga64_code(shdr, breakpoint_suppress, R"(
+(W)	or  (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x8000:ud
+		)");
 
-	emit_iga64_code(shdr, end_system_routine, "				\n\
-(W)	and (1|M0)               cr0.1<1>:ud   cr0.1<0;1,0>:ud   ARG(0):ud	\n\
-	// return to an application						\n\
-(W)	and (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x7FFFFFFD:ud	\n\
-	", 0x7fffff | (1 << 26)); /* clear all exceptions, except read only bit */
+	emit_iga64_code(shdr, end_system_routine, R"(
+(W)	and (1|M0)               cr0.1<1>:ud   cr0.1<0;1,0>:ud   ARG(0):ud
+	// return to an application
+(W)	and (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x7FFFFFFD:ud
+	)", 0x7fffff | (1 << 26)); /* clear all exceptions, except read only bit */
 }
 
 /**
@@ -721,18 +914,18 @@ void gpgpu_shader__end_system_routine_step_if_eq(struct gpgpu_shader *shdr,
 						 uint32_t y_offset,
 						 uint32_t value)
 {
-	emit_iga64_code(shdr, end_system_routine_step_if_eq, "				\n\
-(W)		or  (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x8000:ud	\n\
-(W)		and (1|M0)               cr0.1<1>:ud   cr0.1<0;1,0>:ud   ARG(0):ud	\n\
-		SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 4)				\n\
-(W)		LOAD_SPACE_DW(r31, r30)							\n\
-		// clear the flag register						\n\
-(W)		mov (1|M0)               f0.0<1>:ud    0x0:ud				\n\
-(W)		cmp (1|M0)    (ne)f0.0   null<1>:ud     r31.0<0;1,0>:ud   ARG(2):ud	\n\
-(W&f0.0)	and (1|M0)              cr0.1<1>:ud     cr0.1<0;1,0>:ud   ARG(3):ud	\n\
-		// return to an application						\n\
-(W)		and (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x7FFFFFFD:ud	\n\
-	", 0x807fffff, /* leave breakpoint exception */
+	emit_iga64_code(shdr, end_system_routine_step_if_eq, R"(
+(W)		or  (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x8000:ud
+(W)		and (1|M0)               cr0.1<1>:ud   cr0.1<0;1,0>:ud   ARG(0):ud
+		SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 4)
+(W)		LOAD_SPACE_DW(r31, r30)
+		// clear the flag register
+(W)		mov (1|M0)               f0.0<1>:ud    0x0:ud
+(W)		cmp (1|M0)    (ne)f0.0   null<1>:ud     r31.0<0;1,0>:ud   ARG(2):ud
+(W&f0.0)	and (1|M0)              cr0.1<1>:ud     cr0.1<0;1,0>:ud   ARG(3):ud
+		// return to an application
+(W)		and (1|M0)               cr0.0<1>:ud   cr0.0<0;1,0>:ud   0x7FFFFFFD:ud
+	)", 0x807fffff, /* leave breakpoint exception */
 	y_offset, value, 0x7fffff /* clear all exceptions */ );
 }
 
@@ -754,76 +947,76 @@ void gpgpu_shader__write_a64_d32(struct gpgpu_shader *shdr, uint64_t ppgtt_addr,
 	uint64_t addr = CANONICAL(ppgtt_addr);
 	igt_assert_f((addr & 0x3) == 0, "address must be aligned to DWord!\n");
 
-	emit_iga64_code(shdr, write_a64_d32, "					\n\
-#if GEN_VER >= 2000								\n\
-// Unyped 2D Block Store							\n\
-// Instruction_Store2DBlock							\n\
-// bspec: 63981									\n\
-// src0 address payload (Untyped2DBLOCKAddressPayload) specifies both		\n\
-//	the block parameters and the 2D Surface parameters.			\n\
-// src1 data payload format is selected by Data Size.				\n\
-// Untyped2DBLOCKAddressPayload							\n\
-// bspec: 63986									\n\
-// [243:240] Array Length: 0 (length is 1)					\n\
-// [239:232] Block Height: 0 (height is 1)					\n\
-// [231:224] Block Width: 0x3 (width is 4 bytes)				\n\
-// [223:192] Block Start Y: 0							\n\
-// [191:160] Block Start X: 0							\n\
-// [159:128] Untyped 2D Surface Pitch: 0x3f (pitch is 64 bytes)			\n\
-// [127:96] Untyped 2D Surface Height: 0 (height is 1)				\n\
-// [95:64] Untyped 2D Surface Width: 0x3f (width is 64 bytes)			\n\
-// [63:0] Untyped 2D Surface Base Address					\n\
-// initialize register								\n\
-(W)	mov (8)			r30.0<1>:uq	0x0:uq				\n\
-// [31:0] Untyped 2D Surface Base Address low					\n\
-(W)	mov (1)			r30.0<1>:ud	ARG(0):ud			\n\
-// [63:32] Untyped 2D Surface Base Address high					\n\
-(W)	mov (1)			r30.1<1>:ud ARG(1):ud				\n\
-// [95:64] Untyped 2D Surface Width: 0x3f					\n\
-//	   (Width minus 1 (in bytes) of the 2D surface, it represents 64)	\n\
-(W)	mov (1) 		r30.2<1>:ud	0x3f:ud				\n\
-// [159:128] Untyped 2D Surface Pitch: 0x3f					\n\
-//	     (Pitch minus 1 (in bytes) of the 2D surface, it represents 64)	\n\
-(W)	mov (1)			r30.4<1>:ud	0x3f:ud				\n\
-// [231:224] Block Width: 0x3 (4 bytes)						\n\
-//	     (Specifies the width minus 1 (in number of data elements) for this	\n\
-//	     rectangular region, it represents 4)				\n\
-// Block width (encoded_value + 1) must be a multiple of DW (4 bytes).		\n\
-// [239:232] Block Height: 0							\n\
-//	     (Specifies the height minus 1 (in number of data elements) for	\n\
-//	     this rectangular region, it represents 1)				\n\
-// [243:240] Array Length: 0							\n\
-//	     (Specifies Array Length minus 1 for Load2DBlockArray messages,	\n\
-//	     must be zero for 2D Block Store messages, it represents 1)		\n\
-(W)	mov (1)			r30.7<1>:ud	0x3:ud				\n\
-// src1 data payload size							\n\
-// Block Height x Block Width x Data size / GRF Register size			\n\
-//	=> 1 x 16 x 32bit / 512bit = 1						\n\
-// data payload size is 1							\n\
-(W)	mov (8)			r31.0<1>:uq	0x0:uq				\n\
-(W)	mov (1|M0)		r31.0<1>:ud 	ARG(2):ud			\n\
-// send.ugm Untyped 2D Block Array Store					\n\
-// Format: send.ugm (1) dst src0 src1 ExtMsg MsgDesc				\n\
-// Execution Mask restriction: SIMT1						\n\
-//										\n\
-// Extended Message Descriptor (Dataport Extended Descriptor Imm 2D Block)	\n\
-// bspec: 67780									\n\
-// 0x0 =>									\n\
-// [32:22] Global Y_offset: 0							\n\
-// [21:12] Global X_offset: 0							\n\
-//										\n\
-// Message Descriptor								\n\
-// bspec: 63981									\n\
-// 0x2020407 =>									\n\
-// [30:29] Address Type: 0 (FLAT)						\n\
-// [28:25] Src0 Length: 1							\n\
-// [24:20] Dest Length: 0							\n\
-// [19:16] Cache : 2 (L1UC_L3UC)						\n\
-// [11:9] Data Size: 2 (D32)							\n\
-// [5:0] Store Operation: 7							\n\
-(W)	send.ugm (1)		null	r30	r31:1	0x0	0x2020407	\n\
-#endif										\n\
-	", lower_32_bits(addr), upper_32_bits(addr), value);
+	emit_iga64_code(shdr, write_a64_d32, R"(
+#if GEN_VER >= 2000
+// Unyped 2D Block Store
+// Instruction_Store2DBlock
+// bspec: 63981
+// src0 address payload (Untyped2DBLOCKAddressPayload) specifies both
+//	the block parameters and the 2D Surface parameters.
+// src1 data payload format is selected by Data Size.
+// Untyped2DBLOCKAddressPayload
+// bspec: 63986
+// [243:240] Array Length: 0 (length is 1)
+// [239:232] Block Height: 0 (height is 1)
+// [231:224] Block Width: 0x3 (width is 4 bytes)
+// [223:192] Block Start Y: 0
+// [191:160] Block Start X: 0
+// [159:128] Untyped 2D Surface Pitch: 0x3f (pitch is 64 bytes)
+// [127:96] Untyped 2D Surface Height: 0 (height is 1)
+// [95:64] Untyped 2D Surface Width: 0x3f (width is 64 bytes)
+// [63:0] Untyped 2D Surface Base Address
+// initialize register
+(W)	mov (8)			r30.0<1>:uq	0x0:uq
+// [31:0] Untyped 2D Surface Base Address low
+(W)	mov (1)			r30.0<1>:ud	ARG(0):ud
+// [63:32] Untyped 2D Surface Base Address high
+(W)	mov (1)			r30.1<1>:ud ARG(1):ud
+// [95:64] Untyped 2D Surface Width: 0x3f
+//	   (Width minus 1 (in bytes) of the 2D surface, it represents 64)
+(W)	mov (1)			r30.2<1>:ud	0x3f:ud
+// [159:128] Untyped 2D Surface Pitch: 0x3f
+//	     (Pitch minus 1 (in bytes) of the 2D surface, it represents 64)
+(W)	mov (1)			r30.4<1>:ud	0x3f:ud
+// [231:224] Block Width: 0x3 (4 bytes)
+//	     (Specifies the width minus 1 (in number of data elements) for this
+//	     rectangular region, it represents 4)
+// Block width (encoded_value + 1) must be a multiple of DW (4 bytes).
+// [239:232] Block Height: 0
+//	     (Specifies the height minus 1 (in number of data elements) for
+//	     this rectangular region, it represents 1)
+// [243:240] Array Length: 0
+//	     (Specifies Array Length minus 1 for Load2DBlockArray messages,
+//	     must be zero for 2D Block Store messages, it represents 1)
+(W)	mov (1)			r30.7<1>:ud	0x3:ud
+// src1 data payload size
+// Block Height x Block Width x Data size / GRF Register size
+//	=> 1 x 16 x 32bit / 512bit = 1
+// data payload size is 1
+(W)	mov (8)			r31.0<1>:uq	0x0:uq
+(W)	mov (1|M0)		r31.0<1>:ud	ARG(2):ud
+// send.ugm Untyped 2D Block Array Store
+// Format: send.ugm (1) dst src0 src1 ExtMsg MsgDesc
+// Execution Mask restriction: SIMT1
+//
+// Extended Message Descriptor (Dataport Extended Descriptor Imm 2D Block)
+// bspec: 67780
+// 0x0 =>
+// [32:22] Global Y_offset: 0
+// [21:12] Global X_offset: 0
+//
+// Message Descriptor
+// bspec: 63981
+// 0x2020407 =>
+// [30:29] Address Type: 0 (FLAT)
+// [28:25] Src0 Length: 1
+// [24:20] Dest Length: 0
+// [19:16] Cache : 2 (L1UC_L3UC)
+// [11:9] Data Size: 2 (D32)
+// [5:0] Store Operation: 7
+(W)	send.ugm (1)		null	r30	r31:1	0x0	0x2020407
+#endif
+	)", lower_32_bits(addr), upper_32_bits(addr), value);
 }
 
 /**
@@ -843,75 +1036,75 @@ void gpgpu_shader__read_a64_d32(struct gpgpu_shader *shdr, uint64_t ppgtt_addr)
 
 	igt_assert_f((addr & 0x3) == 0, "address must be aligned to DWord!\n");
 
-	emit_iga64_code(shdr, read_a64_d32, "					\n\
-#if GEN_VER >= 2000								\n\
-// Unyped 2D Block Array Load 							\n\
-// Instruction_Load2DBlockArray							\n\
-// bspec: 63972									\n\
-// src0 address payload (Untyped2DBLOCKAddressPayload) specifies both		\n\
-//	the block parameters and the 2D Surface parameters.			\n\
-// Untyped2DBLOCKAddressPayload							\n\
-// bspec: 63986									\n\
-// [243:240] Array Length: 0 (length is 1)					\n\
-// [239:232] Block Height: 0 (height is 1)					\n\
-// [231:224] Block Width: 0x3 (width is 4 bytes)				\n\
-// [223:192] Block Start Y: 0							\n\
-// [191:160] Block Start X: 0							\n\
-// [159:128] Untyped 2D Surface Pitch: 0x3f (pitch is 64 bytes)			\n\
-// [127:96] Untyped 2D Surface Height: 0 (height is 1)				\n\
-// [95:64] Untyped 2D Surface Width: 0x3f (width is 64 bytes)			\n\
-// [63:0] Untyped 2D Surface Base Address					\n\
-// initialize register								\n\
-(W)	mov (8)			r30.0<1>:uq	0x0:uq				\n\
-// [31:0] Untyped 2D Surface Base Address low					\n\
-(W)	mov (1)			r30.0<1>:ud	ARG(0):ud			\n\
-// [63:32] Untyped 2D Surface Base Address high					\n\
-(W)	mov (1)			r30.1<1>:ud ARG(1):ud				\n\
-// [95:64] Untyped 2D Surface Width: 0x3f					\n\
-//	   (Width minus 1 (in bytes) of the 2D surface, it represents 64)	\n\
-(W)	mov (1) 		r30.2<1>:ud	0x3f:ud				\n\
-// [159:128] Untyped 2D Surface Pitch: 0x3f					\n\
-//	     (Pitch minus 1 (in bytes) of the 2D surface, it represents 64)	\n\
-(W)	mov (1)			r30.4<1>:ud	0x3f:ud				\n\
-// [231:224] Block Width: 0x3 (4 bytes)						\n\
-//	     (Specifies the width minus 1 (in number of data elements) for this	\n\
-//	     rectangular region, it represents 4)				\n\
-// Block width (encoded_value + 1) must be a multiple of DW (4 bytes).		\n\
-// [239:232] Block Height: 0							\n\
-//	     (Specifies the height minus 1 (in number of data elements) for	\n\
-//	     this rectangular region, it represents 1)				\n\
-// [243:240] Array Length: 0							\n\
-//	     (Specifies Array Length minus 1 for Load2DBlockArray messages,	\n\
-//	     must be zero for 2D Block Store messages, it represents 1)		\n\
-(W)	mov (1)			r30.7<1>:ud	0x3:ud				\n\
-//										\n\
-// dest data payload format is selected by Data Size.				\n\
-// Block Height x Block Width x Data size / GRF Register size			\n\
-//	=> 1 x 16 x 32bit / 512bit = 1						\n\
-// data payload format size is 1 GRF Register.					\n\
-//										\n\
-// send.ugm Untyped 2D Block Array Load						\n\
-// Format: send.ugm (1) dst src0 src1 ExtMsg MsgDesc				\n\
-// Execution Mask restriction: SIMT1						\n\
-//										\n\
-// Extended Message Descriptor (Dataport Extended Descriptor Imm 2D Block)	\n\
-// bspec: 67780									\n\
-// 0x0 =>									\n\
-// [32:22] Global Y_offset: 0							\n\
-// [21:12] Global X_offset: 0							\n\
-//										\n\
-// Message Descriptor								\n\
-// bspec: 63972									\n\
-// 0x2128403 =>									\n\
-// [30:29] Address Type: 0 (FLAT)						\n\
-// [28:25] Src0 Length: 1							\n\
-// [24:20] Dest Length: 1							\n\
-// [19:16] Cache : 2 (L1UC_L3UC) 10						\n\
-// [15] Transpose Block: 1							\n\
-// [11:9] Data Size: 2 (D32) 10							\n\
-// [7] VNNI Transform: 0							\n\
-// [5:0] Load Operation: 3 (Load 2D Block) 11					\n\
-(W)	send.ugm (1)		r31	r30	null	0x0	0x2128403	\n\
-#endif										\n\
-	", lower_32_bits(addr), upper_32_bits(addr));
+	emit_iga64_code(shdr, read_a64_d32, R"(
+#if GEN_VER >= 2000
+// Unyped 2D Block Array Load
+// Instruction_Load2DBlockArray
+// bspec: 63972
+// src0 address payload (Untyped2DBLOCKAddressPayload) specifies both
+//	the block parameters and the 2D Surface parameters.
+// Untyped2DBLOCKAddressPayload
+// bspec: 63986
+// [243:240] Array Length: 0 (length is 1)
+// [239:232] Block Height: 0 (height is 1)
+// [231:224] Block Width: 0x3 (width is 4 bytes)
+// [223:192] Block Start Y: 0
+// [191:160] Block Start X: 0
+// [159:128] Untyped 2D Surface Pitch: 0x3f (pitch is 64 bytes)
+// [127:96] Untyped 2D Surface Height: 0 (height is 1)
+// [95:64] Untyped 2D Surface Width: 0x3f (width is 64 bytes)
+// [63:0] Untyped 2D Surface Base Address
+// initialize register
+(W)	mov (8)			r30.0<1>:uq	0x0:uq
+// [31:0] Untyped 2D Surface Base Address low
+(W)	mov (1)			r30.0<1>:ud	ARG(0):ud
+// [63:32] Untyped 2D Surface Base Address high
+(W)	mov (1)			r30.1<1>:ud ARG(1):ud
+// [95:64] Untyped 2D Surface Width: 0x3f
+//	   (Width minus 1 (in bytes) of the 2D surface, it represents 64)
+(W)	mov (1)			r30.2<1>:ud	0x3f:ud
+// [159:128] Untyped 2D Surface Pitch: 0x3f
+//	     (Pitch minus 1 (in bytes) of the 2D surface, it represents 64)
+(W)	mov (1)			r30.4<1>:ud	0x3f:ud
+// [231:224] Block Width: 0x3 (4 bytes)
+//	     (Specifies the width minus 1 (in number of data elements) for this
+//	     rectangular region, it represents 4)
+// Block width (encoded_value + 1) must be a multiple of DW (4 bytes).
+// [239:232] Block Height: 0
+//	     (Specifies the height minus 1 (in number of data elements) for
+//	     this rectangular region, it represents 1)
+// [243:240] Array Length: 0
+//	     (Specifies Array Length minus 1 for Load2DBlockArray messages,
+//	     must be zero for 2D Block Store messages, it represents 1)
+(W)	mov (1)			r30.7<1>:ud	0x3:ud
+//
+// dest data payload format is selected by Data Size.
+// Block Height x Block Width x Data size / GRF Register size
+//	=> 1 x 16 x 32bit / 512bit = 1
+// data payload format size is 1 GRF Register.
+//
+// send.ugm Untyped 2D Block Array Load
+// Format: send.ugm (1) dst src0 src1 ExtMsg MsgDesc
+// Execution Mask restriction: SIMT1
+//
+// Extended Message Descriptor (Dataport Extended Descriptor Imm 2D Block)
+// bspec: 67780
+// 0x0 =>
+// [32:22] Global Y_offset: 0
+// [21:12] Global X_offset: 0
+//
+// Message Descriptor
+// bspec: 63972
+// 0x2128403 =>
+// [30:29] Address Type: 0 (FLAT)
+// [28:25] Src0 Length: 1
+// [24:20] Dest Length: 1
+// [19:16] Cache : 2 (L1UC_L3UC) 10
+// [15] Transpose Block: 1
+// [11:9] Data Size: 2 (D32) 10
+// [7] VNNI Transform: 0
+// [5:0] Load Operation: 3 (Load 2D Block) 11
+(W)	send.ugm (1)		r31	r30	null	0x0	0x2128403
+#endif
+	)", lower_32_bits(addr), upper_32_bits(addr));
 }

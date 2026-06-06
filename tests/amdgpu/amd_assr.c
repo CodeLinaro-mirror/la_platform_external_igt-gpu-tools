@@ -29,7 +29,7 @@
 #include <sys/stat.h>
 
 IGT_TEST_DESCRIPTION("Check if ASSR is enabled on eDP links that support "
-		     "the display authentication by changing scrambling sequence. "
+		     "the display authentication by changing the scrambling sequence. "
 		     "The test also covers embedded and non-removable "
 		     "displays that appear as DP.");
 
@@ -159,26 +159,22 @@ static bool get_internal_display_flag(data_t *data, igt_output_t *output)
 
 static void present_visual_pattern(data_t *data, igt_output_t *output)
 {
+	igt_display_t *display = &data->display;
 	igt_plane_t *primary;
-	igt_pipe_t *pipe;
+	igt_crtc_t *crtc = igt_first_crtc(display);
 	drmModeModeInfo *mode;
 	igt_fb_t fb;
-	cairo_t *cr;
 
 	mode = igt_output_get_mode(output);
 	igt_assert(mode);
-
-	pipe = &data->display.pipes[PIPE_A];
 	primary =
-		igt_pipe_get_plane_type(pipe, DRM_PLANE_TYPE_PRIMARY);
-	igt_output_set_pipe(output, PIPE_A);
+		igt_crtc_get_plane_type(crtc, DRM_PLANE_TYPE_PRIMARY);
+	igt_output_set_crtc(output,
+			    crtc);
 
 	igt_create_fb(data->fd, mode->hdisplay, mode->vdisplay,
 			DRM_FORMAT_XRGB8888, 0, &fb);
-	cr = igt_get_cairo_ctx(fb.fd, &fb);
-	igt_paint_test_pattern(cr, fb.width, fb.height);
-
-	igt_put_cairo_ctx(cr);
+	igt_paint_test_pattern_fb(data->fd, &fb);
 
 	igt_plane_set_fb(primary, &fb);
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
@@ -188,7 +184,7 @@ static void present_visual_pattern(data_t *data, igt_output_t *output)
 
 	igt_plane_set_fb(primary, NULL);
 	igt_remove_fb(data->fd, &fb);
-	igt_output_set_pipe(output, PIPE_NONE);
+	igt_output_set_crtc(output, NULL);
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
 }
 
@@ -267,7 +263,7 @@ static void test_assr_links(data_t *data, uint32_t test_flags)
 
 }
 
-igt_main
+int igt_main()
 {
 	data_t data;
 
@@ -275,7 +271,7 @@ igt_main
 
 	memset(&data, 0, sizeof(data));
 
-	igt_fixture
+	igt_fixture()
 	{
 		data.fd = drm_open_driver_master(DRIVER_ANY);
 
@@ -289,14 +285,14 @@ igt_main
 	igt_describe("Test ASSR on connected DP/eDP links");
 	igt_subtest("assr-links")
 		test_assr_links(&data, TEST_NONE);
-	igt_describe("Test ASSR with DPMS ");
+	igt_describe("Test ASSR with DPMS");
 	igt_subtest("assr-links-dpms")
 		test_assr_links(&data, TEST_DPMS);
-	igt_describe("Test ASSR with suspend ");
+	igt_describe("Test ASSR with suspend");
 	igt_subtest("assr-links-suspend")
 		test_assr_links(&data, TEST_SUSPEND);
 
-	igt_fixture
+	igt_fixture()
 	{
 		igt_display_fini(&data.display);
 		drm_close_driver(data.fd);

@@ -60,7 +60,7 @@ typedef struct {
 	drmModeModeInfo *mode;
 	igt_output_t *output;
 	igt_pipe_crc_t *pipe_crc;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	u32 format;
 
 	struct igt_fb fb[N_FBS];
@@ -73,6 +73,7 @@ typedef struct {
 		FEATURE_COUNT = 8,
 		FEATURE_DEFAULT = 8,
 	} feature;
+	bool is_simulation;
 } data_t;
 
 static void set_damage_clip_w(struct drm_mode_rect *damage, int x1, int y1, int width, int height)
@@ -121,9 +122,8 @@ set_fb_and_collect_crc(data_t *data, igt_plane_t *plane, struct igt_fb *fb,
 	igt_pipe_crc_start(data->pipe_crc);
 	igt_pipe_crc_get_current(data->drm_fd, data->pipe_crc, crc);
 	igt_pipe_crc_stop(data->pipe_crc);
-	igt_assert_f(intel_fbc_is_enabled(data->drm_fd, data->pipe,
-					  IGT_LOG_INFO),
-					  "FBC is not enabled\n");
+	igt_assert_f(intel_fbc_is_enabled(data->crtc, IGT_LOG_INFO),
+		     "FBC is not enabled\n");
 }
 
 static void
@@ -396,9 +396,25 @@ static void cleanup(data_t *data)
 
 	igt_pipe_crc_free(data->pipe_crc);
 
-	igt_output_set_pipe(data->output, PIPE_NONE);
+	igt_output_set_crtc(data->output, NULL);
 
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
+}
+
+static bool check_fbc_supported(data_t *data)
+{
+	if (!intel_fbc_supported(data->crtc)) {
+		igt_info("FBC not supported by the chipset on pipe\n");
+		return false;
+	}
+
+	if (!intel_fbc_plane_size_supported(&data->display, data->mode->hdisplay,
+					    data->mode->vdisplay)) {
+		igt_info("Plane size not supported as per FBC size restrictions\n");
+		return false;
+	}
+
+	return true;
 }
 
 static bool prepare_test(data_t *data)
@@ -406,22 +422,26 @@ static bool prepare_test(data_t *data)
 	igt_display_reset(&data->display);
 
 	data->mode = igt_output_get_mode(data->output);
-	igt_output_set_pipe(data->output, data->pipe);
-	data->pipe_crc = igt_pipe_crc_new(data->drm_fd, data->pipe,
+	igt_output_set_crtc(data->output,
+			    data->crtc);
+	data->pipe_crc = igt_crtc_crc_new(data->crtc,
 					  IGT_PIPE_CRC_SOURCE_AUTO);
 
-	igt_require_f(intel_fbc_supported_on_chipset(data->drm_fd, data->pipe),
-		      "FBC not supported by the chipset on pipe\n");
+	igt_require_f(check_fbc_supported(data), "FBC is not supported with this configuration\n");
 
-	if (psr_sink_support(data->drm_fd, data->debugfs_fd, PSR_MODE_1, NULL) ||
-	    psr_sink_support(data->drm_fd, data->debugfs_fd, PSR_MODE_2, NULL) ||
-	    psr_sink_support(data->drm_fd, data->debugfs_fd, PR_MODE, NULL)) {
-		igt_info("PSR is supported by the sink. Disabling PSR to test Dirty FBC functionality.\n");
-		psr_disable(data->drm_fd, data->debugfs_fd, data->output);
+	if (psr_sink_support(data->drm_fd, data->debugfs_fd, PSR_MODE_1, data->output) ||
+	    psr_sink_support(data->drm_fd, data->debugfs_fd, PSR_MODE_2, data->output) ||
+	    psr_sink_support(data->drm_fd, data->debugfs_fd, PR_MODE, data->output)) {
+		igt_info("PSR/PR supported on %s, disabling for dirty FBC test\n",
+			 igt_output_name(data->output));
+
+		igt_require_f(psr_disable(data->drm_fd, data->debugfs_fd, data->output),
+			      "Failed to disable PSR/PR on %s\n",
+			      igt_output_name(data->output));
 	}
 
 	if (data->feature & FEATURE_FBC)
-		intel_fbc_enable(data->drm_fd);
+		intel_fbc_enable(&data->display);
 
 	return intel_pipe_output_combo_valid(&data->display);
 }
@@ -435,11 +455,12 @@ static void fbc_dirty_rectangle_test(data_t *data, void (*test_func)(data_t *))
 	cleanup(data);
 }
 
-igt_main
+int igt_main()
 {
+	igt_crtc_t *crtc;
 	data_t data = {0};
 
-	igt_fixture {
+	igt_fixture() {
 		data.drm_fd = drm_open_driver_master(DRIVER_XE);
 		igt_require(data.drm_fd >= 0);
 		data.debugfs_fd = igt_debugfs_dir(data.drm_fd);
@@ -449,38 +470,57 @@ igt_main
 		igt_display_require_output(&data.display);
 		igt_require_f(intel_display_ver(intel_get_drm_devid(data.drm_fd)) >= 30,
 			      "FBC with dirty region is not supported\n");
+		data.is_simulation = igt_run_in_simulation();
 	}
 
 	igt_subtest_with_dynamic("fbc-dirty-rectangle-out-visible-area") {
+		bool single_pipe = false;
 		data.feature = FEATURE_FBC;
 
-		for_each_pipe(&data.display, data.pipe) {
-			for_each_valid_output_on_pipe(&data.display, data.pipe, data.output) {
+		for_each_crtc(&data.display, crtc) {
+			data.crtc = crtc;
+			if (single_pipe)
+				break;
+			for_each_valid_output_on_crtc(&data.display,
+						      crtc,
+						      data.output) {
 				data.format = DRM_FORMAT_XRGB8888;
 
 				igt_dynamic_f("pipe-%s-%s",
-					       kmstest_pipe_name(data.pipe),
+					       igt_crtc_name(crtc),
 					       igt_output_name(data.output)) {
 					fbc_dirty_rectangle_test(&data,
 						fbc_dirty_rectangle_outside_visible_region);
 				}
+				single_pipe = data.is_simulation;
+				if (single_pipe)
+					break;
 			}
 		}
 	}
 
 	igt_subtest_with_dynamic("fbc-dirty-rectangle-dirtyfb-tests") {
+		bool single_pipe = false;
 		data.feature = FEATURE_FBC;
 
-		for_each_pipe(&data.display, data.pipe) {
-			for_each_valid_output_on_pipe(&data.display, data.pipe, data.output) {
+		for_each_crtc(&data.display, crtc) {
+			data.crtc = crtc;
+			if (single_pipe)
+				break;
+			for_each_valid_output_on_crtc(&data.display,
+						      crtc,
+						      data.output) {
 				data.format = DRM_FORMAT_XRGB8888;
 
 				igt_dynamic_f("pipe-%s-%s",
-					       kmstest_pipe_name(data.pipe),
+					       igt_crtc_name(crtc),
 					       igt_output_name(data.output)) {
 					fbc_dirty_rectangle_test(&data,
 							fbc_dirty_rectangle_dirtyfb);
 				}
+				single_pipe = data.is_simulation;
+				if (single_pipe)
+					break;
 			}
 		}
 	}
@@ -488,15 +528,23 @@ igt_main
 	igt_subtest_with_dynamic("fbc-dirty-rectangle-different-formats") {
 		uint32_t formats[] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_RGB565};
 		int num_formats = ARRAY_SIZE(formats);
-
+		bool single_pipe = false;
 		data.feature = FEATURE_FBC;
 
-		for_each_pipe(&data.display, data.pipe) {
-			for_each_valid_output_on_pipe(&data.display, data.pipe, data.output) {
-
+		for_each_crtc(&data.display, crtc) {
+			data.crtc = crtc;
+			if (single_pipe)
+				break;
+			for_each_valid_output_on_crtc(&data.display,
+						      crtc,
+						      data.output) {
 				for (int i = 0; i < num_formats; i++) {
+					/* on simulation platforms , limit to single format */
+					if (data.is_simulation && i > 0)
+						break;
+
 					igt_dynamic_f("pipe-%s-%s-format-%s",
-						       kmstest_pipe_name(data.pipe),
+						       igt_crtc_name(crtc),
 						       igt_output_name(data.output),
 						       igt_format_str(formats[i])) {
 						data.format = formats[i];
@@ -504,11 +552,14 @@ igt_main
 							fbc_dirty_rectangle_basic);
 					}
 				}
+				single_pipe = data.is_simulation;
+				if (single_pipe)
+					break;
 			}
 		}
 	}
 
-	igt_fixture {
+	igt_fixture() {
 		igt_display_fini(&data.display);
 		close(data.drm_fd);
 	}

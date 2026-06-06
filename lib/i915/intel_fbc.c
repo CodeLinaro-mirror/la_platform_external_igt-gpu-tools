@@ -12,22 +12,31 @@
 
 #define FBC_STATUS_BUF_LEN 128
 
+void intel_fbc_enable(igt_display_t *display)
+{
+	igt_set_module_param_int(display->drm_fd, "enable_fbc", 1);
+}
+
+void intel_fbc_disable(igt_display_t *display)
+{
+	igt_set_module_param_int(display->drm_fd, "enable_fbc", 0);
+}
+
 /**
- * intel_fbc_supported_on_chipset:
- * @device: fd of the device
- * @pipe: Display pipe
+ * intel_fbc_supported:
+ * @crtc: CRTC
  *
- * Check if FBC is supported by chipset on given pipe.
+ * Check if FBC is supported by chipset on given CRTC.
  *
  * Returns:
  * true if FBC is supported and false otherwise.
  */
-bool intel_fbc_supported_on_chipset(int device, enum pipe pipe)
+bool intel_fbc_supported(igt_crtc_t *crtc)
 {
 	char buf[FBC_STATUS_BUF_LEN];
 	int dir;
 
-	dir = igt_debugfs_pipe_dir(device, pipe, O_DIRECTORY);
+	dir = igt_crtc_debugfs_dir(crtc);
 	igt_require_fd(dir);
 	igt_debugfs_simple_read(dir, "i915_fbc_status", buf, sizeof(buf));
 	close(dir);
@@ -38,13 +47,13 @@ bool intel_fbc_supported_on_chipset(int device, enum pipe pipe)
 		!strstr(buf, "stolen memory not initialised\n");
 }
 
-static bool _intel_fbc_is_enabled(int device, enum pipe pipe, int log_level, char *last_fbc_buf)
+static bool _intel_fbc_is_enabled(igt_crtc_t *crtc, int log_level, char *last_fbc_buf)
 {
 	char buf[FBC_STATUS_BUF_LEN];
 	bool print = true;
 	int dir;
 
-	dir = igt_debugfs_pipe_dir(device, pipe, O_DIRECTORY);
+	dir = igt_crtc_debugfs_dir(crtc);
 	igt_require_fd(dir);
 	igt_debugfs_simple_read(dir, "i915_fbc_status", buf, sizeof(buf));
 	close(dir);
@@ -63,37 +72,35 @@ static bool _intel_fbc_is_enabled(int device, enum pipe pipe, int log_level, cha
 
 /**
  * intel_fbc_is_enabled:
- * @device: fd of the device
- * @pipe: Display pipe
+ * @crtc: CRTC
  * @log_level: Wanted loglevel
  *
- * Check if FBC is enabled on given pipe. Loglevel can be used to
- * control at which loglevel current state is printed out.
+ * Check if FBC is enabled on given CRTC. Loglevel can be used to control
+ * at which loglevel current state is printed out.
  *
  * Returns:
  * true if FBC is enabled.
  */
-bool intel_fbc_is_enabled(int device, enum pipe pipe, int log_level)
+bool intel_fbc_is_enabled(igt_crtc_t *crtc, int log_level)
 {
 	char last_fbc_buf[FBC_STATUS_BUF_LEN] = {'\0'};
 
-	return _intel_fbc_is_enabled(device, pipe, log_level, last_fbc_buf);
+	return _intel_fbc_is_enabled(crtc, log_level, last_fbc_buf);
 }
 
 /**
  * intel_fbc_wait_until_enabled:
- * @device: fd of the device
- * @pipe: Display pipe
+ * @crtc: CRTC
  *
  * Wait until fbc is enabled. Used timeout is constant 2 seconds.
  *
  * Returns:
  * true if FBC got enabled.
  */
-bool intel_fbc_wait_until_enabled(int device, enum pipe pipe)
+bool intel_fbc_wait_until_enabled(igt_crtc_t *crtc)
 {
 	char last_fbc_buf[FBC_STATUS_BUF_LEN] = {'\0'};
-	bool enabled = igt_wait(_intel_fbc_is_enabled(device, pipe, IGT_LOG_DEBUG, last_fbc_buf), 2000, 1);
+	bool enabled = igt_wait(_intel_fbc_is_enabled(crtc, IGT_LOG_DEBUG, last_fbc_buf), 2000, 1);
 
 	if (!enabled)
 		igt_info("FBC is not enabled: \n%s\n", last_fbc_buf);
@@ -104,7 +111,7 @@ bool intel_fbc_wait_until_enabled(int device, enum pipe pipe)
 /**
  * intel_fbc_max_plane_size
  *
- * @fd: fd of the device
+ * @display: display pointer
  * @width: To get the max supported width
  * @height: To get the max supported height
  *
@@ -113,8 +120,9 @@ bool intel_fbc_wait_until_enabled(int device, enum pipe pipe)
  * Returns:
  * None
  */
-void intel_fbc_max_plane_size(int fd, uint32_t *width, uint32_t *height)
+static void intel_fbc_max_plane_size(igt_display_t *display, uint32_t *width, uint32_t *height)
 {
+	int fd = display->drm_fd;
 	const uint32_t dev_id = intel_get_drm_devid(fd);
 	const struct intel_device_info *info = intel_get_device_info(dev_id);
 	int ver = info->graphics_ver;
@@ -138,7 +146,7 @@ void intel_fbc_max_plane_size(int fd, uint32_t *width, uint32_t *height)
 /**
  * intel_fbc_plane_size_supported
  *
- * @fd: fd of the device
+ * @display: display pointer
  * @width: width of the plane to be checked
  * @height: height of the plane to be checked
  *
@@ -147,11 +155,11 @@ void intel_fbc_max_plane_size(int fd, uint32_t *width, uint32_t *height)
  * Returns:
  * true if plane size is within the range as per the FBC supported size restrictions per platform
  */
-bool intel_fbc_plane_size_supported(int fd, uint32_t width, uint32_t height)
+bool intel_fbc_plane_size_supported(igt_display_t *display, uint32_t width, uint32_t height)
 {
 	unsigned int max_w, max_h;
 
-	intel_fbc_max_plane_size(fd, &max_w, &max_h);
+	intel_fbc_max_plane_size(display, &max_w, &max_h);
 
 	return width <= max_w && height <= max_h;
 }
@@ -159,7 +167,7 @@ bool intel_fbc_plane_size_supported(int fd, uint32_t width, uint32_t height)
 /**
  * intel_fbc_supported_for_psr_mode
  *
- * @disp_ver: Display version
+ * @display: display pointer
  * @mode: psr mode
  *
  * FBC and PSR1/PSR2/PR combination support depends on the display version.
@@ -167,9 +175,14 @@ bool intel_fbc_plane_size_supported(int fd, uint32_t width, uint32_t height)
  * Returns:
  * true if FBC and the given PSR mode can be enabled together in a platform
  */
-bool intel_fbc_supported_for_psr_mode(int disp_ver, enum psr_mode mode)
+bool intel_fbc_supported_for_psr_mode(igt_display_t *display, enum psr_mode mode)
 {
+	uint32_t devid;
+	int disp_ver;
 	bool fbc_supported = true;
+
+	devid = intel_get_drm_devid(display->drm_fd);
+	disp_ver = intel_display_ver(devid);
 
 	switch(mode) {
 	case PSR_MODE_1:

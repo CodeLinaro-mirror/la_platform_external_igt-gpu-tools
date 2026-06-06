@@ -185,8 +185,11 @@ int xe_gt_stats_get_count(int fd, int gt, const char *stat)
 		minor(st.st_rdev), gt);
 	f = fopen(path, "r");
 
-	igt_assert_f(f, "Failed to open /sys/kernel/debug/dri/%d/gt%d/stats",
-		     minor(st.st_rdev), gt);
+	if (!f) {
+		igt_warn("Failed to open /sys/kernel/debug/dri/%d/gt%d/stats",
+			 minor(st.st_rdev), gt);
+		return -1;
+	}
 
 	while (fgets(tlb_path, sizeof(tlb_path), f)) {
 		if (strstr(tlb_path, stat) != NULL) {
@@ -217,7 +220,12 @@ bool xe_gt_is_in_c6(int fd, int gt)
 	igt_assert(igt_sysfs_scanf(gt_fd, "gtidle/idle_status", "%s", gt_c_state) == 1);
 	close(gt_fd);
 
-	return strcmp(gt_c_state, "gt-c6") == 0;
+	if (!strcmp(gt_c_state, "gt-c6"))
+		return true;
+
+	igt_debug("GT%d C-state is %s\n", gt, gt_c_state);
+
+	return false;
 }
 
 /**

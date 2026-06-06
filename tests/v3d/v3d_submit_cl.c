@@ -27,11 +27,11 @@ short_timeout(void)
 	return gettime_ns() + SHORT_TIME_NSEC;
 }
 
-igt_main
+int igt_main()
 {
 	int fd;
 
-	igt_fixture
+	igt_fixture()
 		fd = drm_open_driver(DRIVER_V3D);
 
 	igt_describe("Make sure a submission cannot be accepted with a pad different than zero.");
@@ -367,14 +367,14 @@ igt_main
 		do_ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, job->submit);
 		igt_assert(syncobj_wait(fd, &job->submit->out_sync, 1,
 					INT64_MAX, 0, NULL));
-		igt_v3d_perfmon_get_values(fd, job->submit->perfmon_id);
+		igt_v3d_perfmon_get_values(fd, job->submit->perfmon_id, NULL);
 
 		igt_v3d_free_cl_job(fd, job);
 
-		igt_v3d_perfmon_get_values(fd, id);
+		igt_v3d_perfmon_get_values(fd, id, NULL);
 		igt_v3d_perfmon_destroy(fd, id);
 	}
 
-	igt_fixture
+	igt_fixture()
 		drm_close_driver(fd);
 }

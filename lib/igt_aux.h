@@ -255,8 +255,8 @@ void igt_debug_interactive_mode_check(const char *var, const char *expected);
 
 #define clamp(val, lo, hi) min(max(val, lo), hi)
 
-#define min_t(t, x, y)	__careful_cmp((typeof(t))x, (typeof(t))y, <, min_t)
-#define max_t(t, x, y)	__careful_cmp((typeof(t))x, (typeof(t))y, >, max_t)
+#define min_t(t, x, y)	__careful_cmp((typeof(t))(x), (typeof(t))(y), <, min_t)
+#define max_t(t, x, y)	__careful_cmp((typeof(t))(x), (typeof(t))(y), >, max_t)
 
 #define igt_swap(a, b) do {	\
 	typeof(a) _tmp = (a);	\
@@ -351,5 +351,8 @@ uint64_t vfs_file_max(void);
 void *igt_memdup(const void *ptr, size_t len);
 
 void igt_wait_and_close(int fence_fd);
+
+int igt_bitmap_hweight(void *bitmap, int nbits);
+int igt_bitmap_fls(void *bitmap, int nbits);
 
 #endif /* IGT_AUX_H */

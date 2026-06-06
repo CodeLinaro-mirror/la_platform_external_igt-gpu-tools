@@ -18,6 +18,7 @@
 #include "igt.h"
 #include "igt_device.h"
 #include "igt_kmod.h"
+#include "igt_sriov_device.h"
 #include "igt_syncobj.h"
 #include "igt_sysfs.h"
 
@@ -208,13 +209,13 @@ simple_hang(int fd, struct drm_xe_sync *sync)
  * SUBTEST: basic-wedged-read
  * Description: Read wedged_mode debugfs
  */
-igt_main
+int igt_main()
 {
 	struct drm_xe_engine_class_instance *hwe;
 	int fd;
 	char pci_slot[NAME_MAX];
 
-	igt_fixture {
+	igt_fixture() {
 		fd = drm_open_driver(DRIVER_XE);
 		igt_device_get_pci_slot_name(fd, pci_slot);
 	}
@@ -247,11 +248,16 @@ igt_main
 		int err;
 
 		igt_require(igt_debugfs_exists(fd, "wedged_mode", O_RDWR));
+		igt_require(!intel_is_vf_device(fd));
+
+		igt_debugfs_write(fd, "wedged_mode", "2");
+		igt_skip_on_f(igt_sriov_is_pf(fd) && errno == EPERM,
+			      "On PF, upon-any-hang-no-reset (2) wedged mode is restricted to debug builds only\n");
+
 		ignore_wedged_in_dmesg();
 
 		hang_sync.handle = syncobj_create(fd, 0);
 
-		igt_debugfs_write(fd, "wedged_mode", "2");
 		simple_hang(fd, &hang_sync);
 
 		/*
@@ -282,8 +288,12 @@ igt_main
 
 	igt_subtest_f("wedged-mode-toggle") {
 		igt_require(igt_debugfs_exists(fd, "wedged_mode", O_RDWR));
+		igt_require(!intel_is_vf_device(fd));
 
 		igt_debugfs_write(fd, "wedged_mode", "2");
+		igt_skip_on_f(igt_sriov_is_pf(fd) && errno == EPERM,
+			      "On PF, upon-any-hang-no-reset (2) wedged mode is restricted to debug builds only\n");
+
 		igt_assert_eq(simple_ioctl(fd), 0);
 		igt_debugfs_write(fd, "wedged_mode", "1");
 		ignore_wedged_in_dmesg();
@@ -300,7 +310,7 @@ igt_main
 		igt_assert_f(str[0] != '\0', "Failed to read wedged_mode from debugfs!\n");
 	}
 
-	igt_fixture {
+	igt_fixture() {
 		if (igt_debugfs_exists(fd, "fail_gt_reset/probability", O_RDWR)) {
 			igt_debugfs_write(fd, "fail_gt_reset/probability", "0");
 			igt_debugfs_write(fd, "fail_gt_reset/times", "1");

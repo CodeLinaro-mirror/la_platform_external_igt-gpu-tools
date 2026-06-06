@@ -92,8 +92,7 @@ static void set_crtc_size(struct data_t *data)
 	drmModeModeInfo *mode;
 	struct rect_t *crtc = &data->kms.crtc;
 
-	for_each_connector_mode(data->wb_output) {
-		mode = &data->wb_output->config.connector->modes[j__];
+	for_each_connector_mode(data->wb_output, mode) {
 		if (mode->hdisplay == crtc->width && mode->vdisplay == crtc->height) {
 			igt_output_override_mode(data->wb_output, mode);
 			return;
@@ -139,10 +138,10 @@ static struct kms_t default_kms = {
 };
 
 
-igt_simple_main
+int igt_simple_main()
 {
 	struct data_t data = {0};
-	enum pipe pipe = PIPE_NONE;
+	igt_crtc_t *crtc;
 	struct timespec then, now;
 	double elapsed;
 
@@ -162,11 +161,12 @@ igt_simple_main
 	data.wb_output = find_wb_output(&data);
 	igt_require(data.wb_output);
 
-	for_each_pipe(&data.display, pipe) {
+	for_each_crtc(&data.display, crtc) {
 		igt_debug("Selecting pipe %s to %s\n",
-			  kmstest_pipe_name(pipe),
+			  igt_crtc_name(crtc),
 			  igt_output_name(data.wb_output));
-		igt_output_set_pipe(data.wb_output, pipe);
+		igt_output_set_crtc(data.wb_output,
+				    crtc);
 		break;
 	}
 

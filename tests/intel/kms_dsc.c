@@ -79,7 +79,7 @@ typedef struct {
 	igt_output_t *output;
 	int input_bpc;
 	int disp_ver;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	bool limited;
 } data_t;
 
@@ -122,7 +122,7 @@ static void test_cleanup(data_t *data)
 	primary = igt_output_get_plane_type(output, DRM_PLANE_TYPE_PRIMARY);
 	igt_plane_set_fb(primary, NULL);
 
-	igt_output_set_pipe(output, PIPE_NONE);
+	igt_output_set_crtc(output, NULL);
 	igt_remove_fb(data->drm_fd, &data->fb_test_pattern);
 }
 
@@ -164,16 +164,21 @@ static void update_display(data_t *data, uint32_t test_type)
 		force_dsc_fractional_bpp_enable(data->drm_fd, data->output);
 	}
 
-	igt_output_set_pipe(output, data->pipe);
+	igt_output_set_crtc(output, data->crtc);
 	primary = igt_output_get_plane_type(output, DRM_PLANE_TYPE_PRIMARY);
 
 	igt_skip_on(!igt_plane_has_format_mod(primary, data->plane_format,
 		    DRM_FORMAT_MOD_LINEAR));
 
-	mode = igt_output_get_highres_mode(output);
+	/* Sort modes by clock descending to pick the highest bandwidth mode,
+	 * which is most likely to trigger DSC. This handles cases where
+	 * multiple modes share the same resolution but differ in refresh rate.
+	 */
+	igt_sort_connector_modes(output->config.connector, sort_drm_modes_by_clk_dsc);
+	mode = &output->config.connector->modes[0];
 
 	do {
-		if (data->output_format != DSC_FORMAT_RGB && index > 0)
+		if (data->output_format != DSC_FORMAT_RGB)
 			mode = get_next_mode(output, index++);
 
 		if (mode == NULL)
@@ -226,7 +231,7 @@ static void update_display(data_t *data, uint32_t test_type)
 	restore_force_dsc_fractional_bpp_en();
 
 	if (test_type & TEST_DSC_BPC) {
-		current_bpc = igt_get_pipe_current_bpc(data->drm_fd, data->pipe);
+		current_bpc = igt_get_crtc_current_bpc(data->crtc);
 		igt_skip_on_f(data->input_bpc != current_bpc,
 			      "Input bpc = %d is not equal to current bpc = %d\n",
 			      data->input_bpc, current_bpc);
@@ -235,7 +240,7 @@ static void update_display(data_t *data, uint32_t test_type)
 	igt_assert_f(enabled,
 		     "Default DSC enable failed on connector: %s pipe: %s\n",
 		     output->name,
-		     kmstest_pipe_name(data->pipe));
+		     igt_crtc_name(data->crtc));
 reset:
 	test_reset(data);
 
@@ -250,7 +255,7 @@ static void test_dsc(data_t *data, uint32_t test_type, int bpc,
 {
 	igt_display_t *display = &data->display;
 	igt_output_t *output;
-	enum pipe pipe;
+	igt_crtc_t *crtc;
 	char name[3][LEN] = {
 				{0},
 				{0},
@@ -259,18 +264,18 @@ static void test_dsc(data_t *data, uint32_t test_type, int bpc,
 
 	igt_require(check_gen11_bpc_constraint(data->drm_fd, data->input_bpc));
 
-	for_each_pipe_with_valid_output(display, pipe, output) {
+	for_each_crtc_with_valid_output(display, crtc, output) {
 		data->output_format = output_format;
 		data->plane_format = plane_format;
 		data->input_bpc = bpc;
 		data->output = output;
-		data->pipe = pipe;
+		data->crtc = crtc;
 
 		if (!is_dsc_supported_by_sink(data->drm_fd, data->output) ||
-		    !check_gen11_dp_constraint(data->drm_fd, data->output, data->pipe))
+		    !check_gen11_dp_constraint(data->drm_fd, data->output, data->crtc))
 			continue;
 
-		if (igt_get_output_max_bpc(data->drm_fd, output->name) < MIN_DSC_BPC) {
+		if (igt_get_output_max_bpc(output) < MIN_DSC_BPC) {
 			igt_info("Output %s doesn't support min %d-bpc\n", igt_output_name(data->output), MIN_DSC_BPC);
 			continue;
 		}
@@ -292,7 +297,7 @@ static void test_dsc(data_t *data, uint32_t test_type, int bpc,
 		if (test_type & TEST_DSC_BPC)
 			snprintf(&name[2][0], LEN, "-%dbpc", data->input_bpc);
 
-		igt_dynamic_f("pipe-%s-%s%s%s%s",  kmstest_pipe_name(data->pipe), data->output->name,
+		igt_dynamic_f("pipe-%s-%s%s%s%s",  igt_crtc_name(data->crtc), data->output->name,
 			      &name[0][0], &name[1][0], &name[2][0])
 			update_display(data, test_type);
 
@@ -321,9 +326,9 @@ static const char help_str[] =
 
 data_t data = {};
 
-igt_main_args("l", NULL, help_str, opt_handler, &data)
+int igt_main_args("l", NULL, help_str, opt_handler, &data)
 {
-	igt_fixture {
+	igt_fixture() {
 		data.drm_fd = drm_open_driver_master(DRIVER_INTEL | DRIVER_XE);
 		data.devid = intel_get_drm_devid(data.drm_fd);
 		data.disp_ver = intel_display_ver(data.devid);
@@ -415,7 +420,7 @@ igt_main_args("l", NULL, help_str, opt_handler, &data)
 				 DSC_FORMAT_RGB);
 	}
 
-	igt_fixture {
+	igt_fixture() {
 		igt_display_fini(&data.display);
 		drm_close_driver(data.drm_fd);
 	}

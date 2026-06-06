@@ -167,6 +167,8 @@ chipsets = [ 'hsw',
              'mtlgt2', 'mtlgt3',
              'lnl',
              'bmg',
+             'ptl',
+             'cri',
 ]
 
 for chipset in chipsets:
