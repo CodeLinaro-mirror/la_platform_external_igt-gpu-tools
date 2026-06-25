@@ -23,6 +23,7 @@
 #include "igt_debugfs.h"
 #include "ioctl_wrappers.h"
 #include "igt_map.h"
+#include "intel_common.h"
 #include "intel_pat.h"
 
 #include "xe_query.h"
@@ -344,6 +345,26 @@ bool xe_engine_class_supports_multi_queue(int fd, uint32_t engine_class)
 		igt_warn("Engine class 0x%x unknown\n", engine_class);
 		return false;
 	}
+}
+
+/**
+ * xe_has_multi_queue_engine:
+ * @fd: xe device fd
+ *
+ * Returns true if any engine supports multi queue, false otherwise.
+ */
+bool xe_has_multi_queue_engine(int fd)
+{
+	struct drm_xe_engine_class_instance *hwe;
+
+	/* Multi-queue is supported only on IP version 35 and above */
+	if (intel_graphics_ver(intel_get_drm_devid(fd)) < IP_VER(35, 0))
+		return false;
+
+	xe_for_each_multi_queue_engine(fd, hwe)
+		return true;
+
+	return false;
 }
 
 static void xe_device_free(struct xe_device *xe_dev)
@@ -792,6 +813,19 @@ xe_dev_FN(xe_number_engines, engines->num_engines, unsigned int);
  * Returns true if xe device @fd has vram otherwise false.
  */
 xe_dev_FN(xe_has_vram, has_vram, bool);
+
+/**
+ * xe_has_survivability:
+ * @fd: xe device fd
+ *
+ * Returns true if xe device @fd supports survivability mode. Survivability
+ * mode is supported on discrete platforms from Battlemage (BMG) onwards.
+ */
+bool xe_has_survivability(int fd)
+{
+	return is_intel_dgfx(fd) &&
+	       intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(20, 1);
+}
 
 /**
  * xe_vram_size:

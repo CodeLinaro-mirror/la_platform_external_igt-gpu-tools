@@ -302,21 +302,25 @@ static void randomize_plane_setup(chamelium_data_t *data, igt_plane_t *plane,
 				  uint64_t *modifier, bool allow_yuv)
 {
 	int min_dim;
-	uint32_t idx[plane->format_mod_count];
+	uint32_t idx[plane->format_mods.count];
 	unsigned int count = 0;
 	unsigned int i;
+	uint32_t f;
+	uint64_t m;
 
 	/* First pass to count the supported formats. */
-	for (i = 0; i < plane->format_mod_count; i++)
-		if (igt_fb_supported_format(plane->formats[i]) &&
-		    (allow_yuv || !igt_format_is_yuv(plane->formats[i])))
+	for_each_format_and_modifier(&plane->format_mods, f, m) {
+		if (igt_fb_supported_format(f) &&
+		    (allow_yuv || !igt_format_is_yuv(f)))
 			idx[count++] = i;
+		(void)m;
+	}
 
 	igt_assert(count > 0);
 
 	i = idx[rand() % count];
-	*format = plane->formats[i];
-	*modifier = plane->modifiers[i];
+	*format = plane->format_mods.formats[i];
+	*modifier = plane->format_mods.modifiers[i];
 
 	update_tiled_modifier(plane, *width, *height, *format, modifier);
 
@@ -1028,9 +1032,9 @@ int igt_main()
 	igt_describe(test_display_one_mode_desc);
 	connector_dynamic_subtest("hdmi-crc-nonplanar-formats", HDMIA)
 	{
-			int k;
 			igt_output_t *output;
 			igt_plane_t *primary;
+			uint32_t format;
 
 			output = chamelium_prepare_output(&data, port,
 							  IGT_CUSTOM_EDID_BASE);
@@ -1038,24 +1042,19 @@ int igt_main()
 				output, DRM_PLANE_TYPE_PRIMARY);
 			igt_assert(primary);
 
-			for (k = 0; k < primary->format_mod_count; k++) {
-				if (!igt_fb_supported_format(
-					    primary->formats[k]))
+			for_each_format_with_modifier(&primary->format_mods,
+						      format, DRM_FORMAT_MOD_LINEAR) {
+				if (!igt_fb_supported_format(format))
 					continue;
 
-				if (igt_format_is_yuv(primary->formats[k]))
-					continue;
-
-				if (primary->modifiers[k] !=
-				    DRM_FORMAT_MOD_LINEAR)
+				if (igt_format_is_yuv(format))
 					continue;
 
 				igt_dynamic_f(
 					"%s",
-					igt_format_str(primary->formats[k]))
+					igt_format_str(format))
 					test_display_one_mode(
-						&data, port,
-						primary->formats[k],
+						&data, port, format,
 						CHAMELIUM_CHECK_CRC, 1);
 			}
 		}
@@ -1067,9 +1066,9 @@ int igt_main()
 	igt_describe(test_display_one_mode_desc);
 	connector_dynamic_subtest("hdmi-cmp-planar-formats", HDMIA)
 	{
-			int k;
 			igt_output_t *output;
 			igt_plane_t *primary;
+			uint32_t format;
 
 			output = chamelium_prepare_output(&data, port,
 							  IGT_CUSTOM_EDID_BASE);
@@ -1077,24 +1076,19 @@ int igt_main()
 				output, DRM_PLANE_TYPE_PRIMARY);
 			igt_assert(primary);
 
-			for (k = 0; k < primary->format_mod_count; k++) {
-				if (!igt_fb_supported_format(
-					    primary->formats[k]))
+			for_each_format_with_modifier(&primary->format_mods,
+						      format, DRM_FORMAT_MOD_LINEAR) {
+				if (!igt_fb_supported_format(format))
 					continue;
 
-				if (!igt_format_is_yuv(primary->formats[k]))
-					continue;
-
-				if (primary->modifiers[k] !=
-				    DRM_FORMAT_MOD_LINEAR)
+				if (!igt_format_is_yuv(format))
 					continue;
 
 				igt_dynamic_f(
 					"%s",
-					igt_format_str(primary->formats[k]))
+					igt_format_str(format))
 					test_display_one_mode(
-						&data, port,
-						primary->formats[k],
+						&data, port, format,
 						CHAMELIUM_CHECK_CHECKERBOARD,
 						1);
 			}

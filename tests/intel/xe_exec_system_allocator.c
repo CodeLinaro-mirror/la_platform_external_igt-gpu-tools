@@ -508,7 +508,7 @@ static void __aligned_partial_free(struct aligned_alloc_type  *aligned_alloc_typ
  * Description: performs prefetch and page migration
  * Test category: functionality test
  *
- * SUBTEST: madvise-preffered-loc-atomic-vram
+ * SUBTEST: madvise-preffered-loc-atomic-device
  * Description: performs both atomic and preferred loc madvise operations atomic device attributes set
  * Test category: functionality test
  *
@@ -1380,7 +1380,10 @@ madvise_prefetch_op(int fd, uint32_t vm, uint64_t addr, size_t bo_size,
 	uint32_t num_ranges;
 
 	if (flags & PREFETCH_SPLIT_VMA) {
-		bo_size = ALIGN(bo_size, SZ_4K);
+		uint16_t dev_id = intel_get_drm_devid(fd);
+		size_t alignment = IS_PONTEVECCHIO(dev_id) ? SZ_64K : SZ_4K;
+
+		bo_size = ALIGN(bo_size, alignment);
 
 		xe_vm_prefetch_async(fd, vm, 0, 0, addr, bo_size, NULL, 0, 0);
 
@@ -2250,6 +2253,9 @@ struct xe_gt_stats_snapshot {
 	int svm_4K_pagefault_us;
 	int svm_64K_pagefault_us;
 	int svm_2M_pagefault_us;
+	int svm_4K_cpu_copy_kb;
+	int svm_64K_cpu_copy_kb;
+	int svm_2M_cpu_copy_kb;
 };
 
 static void read_gt_stats_snapshot(int fd,
@@ -2262,35 +2268,41 @@ static void read_gt_stats_snapshot(int fd,
 		xe_gt_stats_get_count(fd, eci->gt_id, "svm_64K_pagefault_us");
 	snapshot->svm_2M_pagefault_us =
 		xe_gt_stats_get_count(fd, eci->gt_id, "svm_2M_pagefault_us");
+	snapshot->svm_4K_cpu_copy_kb =
+		xe_gt_stats_get_count(fd, eci->gt_id, "svm_4K_cpu_copy_kb");
+	snapshot->svm_64K_cpu_copy_kb =
+		xe_gt_stats_get_count(fd, eci->gt_id, "svm_64K_cpu_copy_kb");
+	snapshot->svm_2M_cpu_copy_kb =
+		xe_gt_stats_get_count(fd, eci->gt_id, "svm_2M_cpu_copy_kb");
 }
 
 /* compute flags */
 #define TOUCH_ONCE		(0x1 << 0)
 #define ACCESS_DEVICE_HOST	(0x1 << 1)
+#define USE_MADV_DONTNEED	(0x1 << 2)
 
 /**
  * SUBTEST: compute
  * Description: Run a simple compute kernel with the system allocator
  * Test category: functionality test
  *
- * SUBTEST: eu-fault-4k-%s
- * Description: Run a simple compute kernel %arg[1] on a 4KB malloc'ed buffer
- * Test category: performance test
- *
- * SUBTEST: eu-fault-64k-%s
- * Description: Run a simple compute kernel %arg[1] on a 64KB malloc'ed buffer
- * Test category: performance test
- *
- * SUBTEST: eu-fault-2m-%s
- * Description: Run a simple compute kernel %arg[1] on a 2MB malloc'ed buffer
+ * SUBTEST: eu-fault-%s-%s
+ * Description: Run a simple compute kernel %arg[2] on a %arg[1] malloc'ed buffer
  * Test category: performance test
  *
  * arg[1]:
+ *
+ * @4k:		4KB
+ * @64k:	64KB
+ * @2m:		2MB
+ *
+ * arg[2]:
  *
  * @once-device:				touch the buffer only once, from the device
  * @once-device-host:				touch the buffer only once, from the device then from the host
  * @range-device:				touch the whole buffer, from the device
  * @range-device-host:				touch the whole buffer, from the device then from the host
+ * @range-device-host-madvise-dontneed:		touch the whole buffer, from the device then from the host, with madvise(MADV_DONTNEED) used
  */
 static void
 test_compute(int fd, struct drm_xe_engine_class_instance *eci, size_t size,
@@ -2321,7 +2333,7 @@ test_compute(int fd, struct drm_xe_engine_class_instance *eci, size_t size,
 	xe_wait_ufence(fd, &bo_sync->sync, USER_FENCE_VALUE, 0, FIVE_SEC);
 
 	env.loop_count = (flags & TOUCH_ONCE) ? 1 : env.array_size;
-	env.skip_results_check = !(flags & ACCESS_DEVICE_HOST);
+	env.skip_results_check = !(flags & ACCESS_DEVICE_HOST) || (flags & MADV_DONTNEED);
 	env.vm = vm;
 
 	read_gt_stats_snapshot(fd, eci, &stats_before);
@@ -2344,6 +2356,22 @@ test_compute(int fd, struct drm_xe_engine_class_instance *eci, size_t size,
 
 		xe_run_intel_compute_kernel_on_engine(fd, eci, &env, EXECENV_PREF_SYSTEM);
 
+		if (flags & ACCESS_DEVICE_HOST) {
+			float total = 0;
+
+			if (flags & USE_MADV_DONTNEED)
+				igt_assert_eq(madvise(compute_input, size, MADV_DONTNEED), 0);
+
+			/*
+			 * No functional purpose, just force a read on host
+			 */
+			for (int j = 0; j < env.array_size; j++)
+				total += compute_input[j];
+
+			if (!total)
+				igt_debug("compute_input is zeros\n");
+		}
+
 		free(compute_input);
 	}
 
@@ -2363,6 +2391,18 @@ test_compute(int fd, struct drm_xe_engine_class_instance *eci, size_t size,
 				 (stats_after.svm_2M_pagefault_us -
 				  stats_before.svm_2M_pagefault_us) / loops);
 		}
+	}
+
+	if ((flags & ACCESS_DEVICE_HOST) && (flags & USE_MADV_DONTNEED)) {
+		if (size == SZ_4K)
+			igt_assert_eq(stats_before.svm_4K_cpu_copy_kb,
+				      stats_after.svm_4K_cpu_copy_kb);
+		else if (size == SZ_64K)
+			igt_assert_eq(stats_before.svm_64K_cpu_copy_kb,
+				      stats_after.svm_64K_cpu_copy_kb);
+		else if (size == SZ_2M)
+			igt_assert_eq(stats_before.svm_2M_cpu_copy_kb,
+				      stats_after.svm_2M_cpu_copy_kb);
 	}
 
 	unbind_system_allocator();
@@ -2498,7 +2538,7 @@ int igt_main()
 		{ "atomic-inc", MADVISE_OP | MADVISE_ATOMIC_DEVICE | ATOMIC_BATCH },
 		{ "preffered-loc-sram-migrate-pages",
 		  MADVISE_OP | MADVISE_SWIZZLE | MIGRATE_ALL_PAGES | ATOMIC_BATCH },
-		{ "preffered-loc-atomic-vram",
+		{ "preffered-loc-atomic-device",
 		  MADVISE_OP | PREFERRED_LOC_ATOMIC_DEVICE | ATOMIC_BATCH },
 		{ "preffered-loc-atomic-gl",
 		  MADVISE_OP | PREFERRED_LOC_ATOMIC_GL | ATOMIC_BATCH },
@@ -2525,7 +2565,17 @@ int igt_main()
 		{ "once-device-host", TOUCH_ONCE | ACCESS_DEVICE_HOST },
 		{ "range-device", 0 },
 		{ "range-device-host", ACCESS_DEVICE_HOST },
+		{ "range-device-host-madvise-dontneed", ACCESS_DEVICE_HOST | USE_MADV_DONTNEED },
 		{ NULL },
+	};
+	const struct {
+		const char *name;
+		size_t size;
+	} csizes[] = {
+		{ "4k", SZ_4K },
+		{ "64k", SZ_64K },
+		{ "2m", SZ_2M },
+		{ NULL, 0 },
 	};
 
 	const struct section intel_get_pat_idx_functions[] = {
@@ -2752,9 +2802,19 @@ int igt_main()
 
 	for (const struct section *s = msections; s->name; s++) {
 		igt_subtest_f("madvise-%s", s->name) {
-			xe_for_each_engine(fd, hwe)
-				test_exec(fd, hwe, 1, 1, SZ_64K, 0, 0, NULL,
+			xe_for_each_engine(fd, hwe) {
+				/*
+				 * PREFETCH_SPLIT_VMA splits the buffer in half
+				 * and migrates the first half. On platforms with
+				 * 64K VRAM granularity (e.g. PVC), each half
+				 * must be >= 64K, so use SZ_128K as bo_size.
+				 */
+				size_t bo_size = (s->flags & PREFETCH_SPLIT_VMA) ?
+						 SZ_128K : SZ_64K;
+
+				test_exec(fd, hwe, 1, 1, bo_size, 0, 0, NULL,
 					  NULL, s->flags, NULL);
+			}
 		}
 	}
 
@@ -2779,18 +2839,11 @@ int igt_main()
 				test_compute(fd, hwe, SZ_2M, 0, svm_compute_loops);
 
 	for (const struct section *s = csections; s->name; s++) {
-		igt_subtest_f("eu-fault-4k-%s", s->name)
-			xe_for_each_engine(fd, hwe)
-				if (hwe->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
-					test_compute(fd, hwe, SZ_4K, s->flags, svm_compute_loops);
-		igt_subtest_f("eu-fault-64k-%s", s->name)
-			xe_for_each_engine(fd, hwe)
-				if (hwe->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
-					test_compute(fd, hwe, SZ_64K, s->flags, svm_compute_loops);
-		igt_subtest_f("eu-fault-2m-%s", s->name)
-			xe_for_each_engine(fd, hwe)
-				if (hwe->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
-					test_compute(fd, hwe, SZ_2M, s->flags, svm_compute_loops);
+		for (int i = 0; csizes[i].name; i++)
+			igt_subtest_f("eu-fault-%s-%s", csizes[i].name, s->name)
+				xe_for_each_engine(fd, hwe)
+					if (hwe->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
+						test_compute(fd, hwe, csizes[i].size, s->flags, svm_compute_loops);
 	}
 
 	igt_fixture() {

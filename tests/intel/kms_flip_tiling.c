@@ -230,6 +230,7 @@ int igt_main()
 		bool run_in_simulation = igt_run_in_simulation();
 
 		for_each_crtc_with_valid_output(&data.display, crtc, output) {
+			uint64_t modifier[2];
 			igt_plane_t *plane;
 
 			igt_display_reset(&data.display);
@@ -242,22 +243,13 @@ int igt_main()
 
 			plane = igt_output_get_plane_type(output, DRM_PLANE_TYPE_PRIMARY);
 
-			for (int i = 0; i < plane->format_mod_count; i++) {
-				if (plane->formats[i] != data.testformat)
-					continue;
-
-				for (int j = 0; j < plane->format_mod_count; j++) {
-					uint64_t modifier[2] = {
-						plane->modifiers[i],
-						plane->modifiers[j],
-					};
-
-					if (plane->formats[j] != data.testformat)
-						continue;
-
+			for_each_modifier_with_format(&plane->format_mods,
+						      data.testformat, modifier[0]) {
+				for_each_modifier_with_format(&plane->format_mods,
+							      data.testformat, modifier[1]) {
 					if (run_in_simulation &&
-					    (!is_basic_tiling_modifier(plane->modifiers[i]) ||
-					     !is_basic_tiling_modifier(plane->modifiers[j])))
+					    (!is_basic_tiling_modifier(modifier[0]) ||
+					     !is_basic_tiling_modifier(modifier[1])))
 						continue;
 
 					igt_dynamic_f("pipe-%s-%s-%s-to-%s",

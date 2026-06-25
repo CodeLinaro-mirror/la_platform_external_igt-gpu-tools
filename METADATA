@@ -8,14 +8,14 @@ third_party {
   license_type: NOTICE
   last_upgrade_date {
     year: 2026
-    month: 5
-    day: 21
+    month: 6
+    day: 25
   }
   homepage: "https://gitlab.freedesktop.org/drm/igt-gpu-tools"
   identifier {
     type: "Git"
     value: "https://gitlab.freedesktop.org/drm/igt-gpu-tools"
-    version: "73eddd089afd99e93ff688dfcad56b1c54d30a70"
+    version: "8ffb24b1cc671b9e967e104d1a6b39e177845e3a"
     primary_source: true
   }
 }

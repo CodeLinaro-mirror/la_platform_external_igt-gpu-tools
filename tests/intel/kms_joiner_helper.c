@@ -183,3 +183,107 @@ bool igt_assign_pipes_for_outputs(int drm_fd,
 	}
 	return true;
 }
+
+/**
+ * intel_max_hdisplay_non_joiner_mode_found:
+ * @drm_fd: drm file descriptor
+ * @connector: libdrm connector
+ * @max_dot_clock: max dot clock frequency
+ * @mode: libdrm mode to be filled
+ *
+ * Find the mode with maximum hdisplay that does not require bigjoiner.
+ *
+ * Bigjoiner is triggered when EITHER:
+ * - hdisplay > max_pipe_hdisplay (platform's single-pipe width limit)
+ * - clock > max_dotclock (platform's clock limit)
+ *
+ * Prioritizes hdisplay as the primary metric, using clock as a
+ * tiebreaker when multiple modes have identical hdisplay. This is correct for
+ * display testing where maximum supported resolution is the primary concern.
+ *
+ * Returns: true if a valid non-joiner mode exists, false otherwise.
+ */
+bool intel_max_hdisplay_non_joiner_mode_found(int drm_fd, drmModeConnector *connector,
+					     int max_dotclock, drmModeModeInfo *mode)
+{
+	bool found = false;
+
+	for (int i = 0; i < connector->count_modes; i++) {
+		drmModeModeInfo *current_mode = &connector->modes[i];
+
+	if (igt_bigjoiner_possible(drm_fd, current_mode, max_dotclock))
+		continue;
+
+	if (!found || current_mode->hdisplay > mode->hdisplay ||
+	    (current_mode->hdisplay == mode->hdisplay &&
+	     current_mode->clock > mode->clock)) {
+		*mode = *current_mode;
+		found = true;
+	}
+	}
+
+	return found;
+}
+
+bool intel_mode_needs_joiner(int drm_fd, drmModeModeInfo *mode)
+{
+	int max_dotclock = igt_get_max_dotclock(drm_fd);
+
+	return igt_bigjoiner_possible(drm_fd, mode, max_dotclock) ||
+	       igt_ultrajoiner_possible(drm_fd, mode, max_dotclock);
+}
+
+/**
+ * igt_is_joiner_supported_by_source:
+ * @drm_fd: drm file descriptor
+ * @joiner_type: joiner type
+ *
+ * Returns: True if (ultra|big)joiner is supported by platform, false otherwise
+ */
+bool igt_is_joiner_supported_by_source(int drm_fd, enum joined_pipes joiner_type)
+{
+	int disp_ver;
+	bool is_dgfx;
+
+	is_dgfx = is_xe_device(drm_fd) ? xe_has_vram(drm_fd) : gem_has_lmem(drm_fd);
+	disp_ver = intel_display_ver(intel_get_drm_devid(drm_fd));
+
+	switch (joiner_type) {
+	case JOINED_PIPES_BIG_JOINER:
+		if (disp_ver < 12) {
+			igt_info("Bigjoiner is not supported on D11 and older platforms.\n");
+			return false;
+		}
+		return true;
+	case JOINED_PIPES_ULTRA_JOINER:
+		if (!is_dgfx || disp_ver != 14) {
+			igt_info("Ultrajoiner is supported on dgfx with D14 only.\n");
+			return false;
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+/**
+ * igt_get_joined_pipes_name:
+ * @val: joined_pipes enum value
+ *
+ * Returns: A readable string for the given joined_pipes enum value.
+ */
+const char *igt_get_joined_pipes_name(enum joined_pipes val)
+{
+	switch (val) {
+	case JOINED_PIPES_DEFAULT:
+		return "";
+	case JOINED_PIPES_NONE:
+		return "none";
+	case JOINED_PIPES_BIG_JOINER:
+		return "bigjoiner";
+	case JOINED_PIPES_ULTRA_JOINER:
+		return "ultrajoiner";
+	default:
+		igt_assert(false);
+	}
+}

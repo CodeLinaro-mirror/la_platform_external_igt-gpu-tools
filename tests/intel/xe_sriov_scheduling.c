@@ -3,6 +3,7 @@
  * Copyright © 2025 Intel Corporation
  */
 #include "igt.h"
+#include "igt_perf.h"
 #include "igt_sriov_device.h"
 #include "igt_syncobj.h"
 #include "igt_sysfs.h"
@@ -85,6 +86,15 @@ struct subm_set {
 	pthread_barrier_t barrier;
 };
 
+static uint64_t current_timestamp_ns(void)
+{
+	struct timespec tv;
+
+	igt_gettime(&tv);
+
+	return tv.tv_sec * (uint64_t)NSEC_PER_SEC + (uint64_t)tv.tv_nsec;
+}
+
 static void subm_init(struct subm *s, int fd, int vf_num, uint64_t addr,
 		      struct drm_xe_engine_class_instance hwe,
 		      unsigned int inflight)
@@ -148,6 +158,7 @@ static void subm_fini(struct subm *s)
 static void subm_workload_init(struct subm *s, struct subm_work_desc *work)
 {
 	s->work = *work;
+
 	s->expected_ticks = xe_spin_nsec_to_ticks(s->fd, s->hwe.gt_id,
 						  s->work.duration_ms * 1000000);
 	for (unsigned int i = 0; i < s->slots; i++)
@@ -164,8 +175,6 @@ static void subm_wait_slot(struct subm *s, unsigned int slot, uint64_t abs_timeo
 
 static void subm_exec_slot(struct subm *s, unsigned int slot)
 {
-	struct timespec tv;
-
 	syncobj_reset(s->fd, &s->done_fence[slot], 1);
 	memset(&s->sync[0], 0, sizeof(s->sync));
 	s->sync[0].type = DRM_XE_SYNC_TYPE_SYNCOBJ;
@@ -174,8 +183,7 @@ static void subm_exec_slot(struct subm *s, unsigned int slot)
 	s->exec.num_syncs = 1;
 	s->exec.syncs = to_user_pointer(&s->sync[0]);
 	s->exec.address = s->addr[slot];
-	igt_gettime(&tv);
-	s->submit_ts[slot] = (uint64_t)tv.tv_sec * (uint64_t)NSEC_PER_SEC + (uint64_t)tv.tv_nsec;
+	s->submit_ts[slot] = current_timestamp_ns();
 	xe_exec(s->fd, &s->exec);
 }
 
@@ -200,12 +208,9 @@ static void subm_exec_loop(struct subm *s, struct subm_stats *stats,
 {
 	const unsigned int inflight = s->slots;
 	unsigned int submitted = 0;
-	struct timespec tv;
 	unsigned int i;
 
-	igt_gettime(&tv);
-	stats->start_timestamp =
-		tv.tv_sec * (uint64_t)NSEC_PER_SEC + tv.tv_nsec;
+	stats->start_timestamp = current_timestamp_ns();
 	igt_debug("[%s] start_timestamp: %f\n", s->id, stats->start_timestamp * 1e-9);
 
 	/* Prefill */
@@ -222,9 +227,7 @@ static void subm_exec_loop(struct subm *s, struct subm_stats *stats,
 		unsigned int slot = i % inflight;
 
 		subm_wait_slot(s, slot, INT64_MAX);
-		igt_gettime(&tv);
-		stats->complete_ts[i] = (uint64_t)tv.tv_sec * (uint64_t)NSEC_PER_SEC +
-					(uint64_t)tv.tv_nsec;
+		stats->complete_ts[i] = current_timestamp_ns();
 		igt_stats_push(&stats->samples, stats->complete_ts[i] - s->submit_ts[slot]);
 
 		if (!subm_is_work_complete(s, slot)) {
@@ -246,8 +249,7 @@ static void subm_exec_loop(struct subm *s, struct subm_stats *stats,
 		}
 	}
 
-	igt_gettime(&tv);
-	stats->end_timestamp = tv.tv_sec * (uint64_t)NSEC_PER_SEC + tv.tv_nsec;
+	stats->end_timestamp = current_timestamp_ns();
 	igt_debug("[%s] end_timestamp: %f\n", s->id, stats->end_timestamp * 1e-9);
 }
 
@@ -370,6 +372,7 @@ static void init_vf_ids(uint8_t *array, size_t n,
 struct vf_sched_params {
 	uint32_t exec_quantum_ms;
 	uint32_t preempt_timeout_us;
+	enum xe_sriov_sched_priority priority;
 };
 
 static int __set_vfs_scheduling_params(int pf_fd, int num_vfs,
@@ -387,6 +390,12 @@ static int __set_vfs_scheduling_params(int pf_fd, int num_vfs,
 	if (igt_warn_on_f(ret,
 			  "Failed to bulk set preempt timeout=%u: %d\n",
 			  p->preempt_timeout_us, ret))
+		return ret;
+
+	ret = __xe_sriov_admin_bulk_set_sched_priority(pf_fd, p->priority);
+	if (igt_warn_on_f(ret,
+			  "Failed to bulk set sched priority=%d: %d\n",
+			  p->priority, ret))
 		return ret;
 
 	return ret;
@@ -463,55 +472,8 @@ static void compute_common_time_frame_stats(struct subm_set *set)
 	}
 }
 
-static void log_sample_values(char *id, struct subm_stats *stats,
-			      double comparison_mean, double outlier_treshold)
-{
-	const uint64_t *values = stats->samples.values_u64;
-	unsigned int n = stats->samples.n_values;
-	char buffer[2048];
-	char *p = buffer, *pend = buffer + sizeof(buffer);
-	unsigned int i;
-	const unsigned int edge_items = 3;
-	bool is_outlier;
-	double tolerance = outlier_treshold * comparison_mean;
-
-	p += snprintf(p, pend - p,
-		      "[%s] start=%f end=%f nsamples=%u comparison_mean=%.2fms\n",
-		      id, stats->start_timestamp * 1e-9, stats->end_timestamp * 1e-9, n,
-		      comparison_mean * 1e-6);
-
-	for (i = 0; i < n && p < pend; ++i) {
-		is_outlier = fabs(values[i] - comparison_mean) > tolerance;
-
-		if (n <= 2 * edge_items || i < edge_items ||
-		    i >= n - edge_items || is_outlier) {
-			if (is_outlier) {
-				double pct_diff =
-					100 *
-					(comparison_mean ?
-						 (values[i] - comparison_mean) /
-							 comparison_mean :
-						 1.0);
-
-				p += snprintf(p, pend - p,
-					      "%0.2f @%d Pct Diff %0.2f%%\n",
-					      values[i] * 1e-6, i,
-					      pct_diff);
-			} else {
-				p += snprintf(p, pend - p, "%0.2f\n",
-					      values[i] * 1e-6);
-			}
-		}
-
-		if (i == edge_items && n > 2 * edge_items)
-			p += snprintf(p, pend - p, "...\n");
-	}
-
-	igt_debug("%s\n", buffer);
-}
-
 #define MIN_NUM_REPEATS 25
-#define MIN_EXEC_QUANTUM_MS 1
+#define MIN_EXEC_QUANTUM_MS 2
 #define MAX_EXEC_QUANTUM_MS 32
 #define MIN_JOB_DURATION_MS 2
 #define MAX_TOTAL_DURATION_MS 15000
@@ -524,7 +486,7 @@ struct job_sched_params {
 	struct vf_sched_params sched_params;
 };
 
-static uint32_t sysfs_get_job_timeout_ms(int fd, struct drm_xe_engine_class_instance *eci)
+static uint32_t sysfs_get_job_timeout_ms(int fd, const struct drm_xe_engine_class_instance *eci)
 {
 	int engine_dir;
 	uint32_t ret;
@@ -607,10 +569,12 @@ static unsigned int select_inflight_k(unsigned int duration_ms,
 static struct vf_sched_params prepare_vf_sched_params(int num_threads,
 						      int min_num_repeats,
 						      int job_timeout_ms,
-						      const struct subm_opts *opts)
+						      const struct subm_opts *opts,
+						      enum xe_sriov_sched_priority priority)
 {
 	struct vf_sched_params params = { MIN_EXEC_QUANTUM_MS,
-					  derive_preempt_timeout_us(MIN_EXEC_QUANTUM_MS) };
+					  derive_preempt_timeout_us(MIN_EXEC_QUANTUM_MS),
+						  priority };
 
 	if (opts->exec_quantum_ms || opts->preempt_timeout_us) {
 		if (opts->exec_quantum_ms)
@@ -638,58 +602,480 @@ static struct vf_sched_params prepare_vf_sched_params(int num_threads,
 }
 
 static struct job_sched_params
-prepare_job_sched_params(int num_threads, int job_timeout_ms, const struct subm_opts *opts)
+prepare_job_sched_params(int num_threads, int job_timeout_ms, const struct subm_opts *opts,
+			 enum xe_sriov_sched_priority priority)
 {
 	struct job_sched_params params = { };
 
 	params.sched_params = prepare_vf_sched_params(num_threads, MIN_NUM_REPEATS,
-						      job_timeout_ms, opts);
+						      job_timeout_ms, opts, priority);
 	params.duration_ms = calculate_job_duration_ms(params.sched_params.exec_quantum_ms);
 	params.num_repeats = adjust_num_repeats(params.duration_ms, num_threads);
 
 	return params;
 }
 
-/**
- * SUBTEST: equal-throughput
- * Description:
- *   Check all VFs with same scheduling settings running same workload
- *   achieve the same throughput.
- */
-static void throughput_ratio(int pf_fd, int num_vfs, const struct subm_opts *opts)
+struct vf_config {
+	unsigned int vf_id;
+	struct vf_sched_params sched_params;
+	bool run_workload;
+};
+
+struct runtime_metrics {
+	unsigned int vf_id;
+	uint64_t engine_active_ticks;
+	uint64_t engine_total_ticks;
+	double measured_total_tick_share;
+	double active_to_total_ratio;
+	double measured_throughput_share;
+	double expected_throughput_share;
+	double expected_active_to_total_ratio;
+	double expected_total_tick_share;
+};
+
+struct perf_counters {
+	int pmu_fd[2];
+	uint64_t before[2];
+	uint64_t after[2];
+};
+
+static char perf_device[NAME_MAX];
+
+static bool has_perf_event(const char *device, const char *event)
+{
+	char path[512];
+
+	snprintf(path, sizeof(path),
+		 "/sys/bus/event_source/devices/%s/events/%s",
+		 device, event);
+
+	return access(path, F_OK) == 0;
+}
+
+static int perf_open_group(int xe, uint64_t config, int group)
+{
+	int fd;
+
+	fd = igt_perf_open_group(xe_perf_type_id(xe), config, group);
+	igt_skip_on(fd < 0 && errno == ENODEV);
+	igt_assert_fd(fd);
+
+	return fd;
+}
+
+static uint64_t perf_read_values(int fd, unsigned int num, uint64_t *val)
+{
+	uint64_t buf[2 + num];
+	unsigned int i;
+
+	igt_assert_eq(read(fd, buf, sizeof(buf)), sizeof(buf));
+
+	for (i = 0; i < num; i++)
+		val[i] = buf[2 + i];
+
+	return buf[1];
+}
+
+static uint64_t perf_add_format_config(const char *format, uint64_t val)
+{
+	uint64_t config;
+	uint32_t shift;
+	int ret;
+
+	ret = perf_event_format(perf_device, format, &shift);
+	igt_assert(ret >= 0);
+	config = val << shift;
+
+	return config;
+}
+
+static uint64_t perf_get_event_config(unsigned int gt,
+				      const struct drm_xe_engine_class_instance *eci,
+				      const char *event)
+{
+	uint64_t perf_config = 0;
+	int ret;
+
+	ret = perf_event_config(perf_device, event, &perf_config);
+	igt_assert(ret >= 0);
+	perf_config |= perf_add_format_config("gt", gt);
+
+	if (eci) {
+		perf_config |= perf_add_format_config("engine_class", eci->engine_class);
+		perf_config |= perf_add_format_config("engine_instance", eci->engine_instance);
+	}
+
+	return perf_config;
+}
+
+static uint64_t perf_get_event_config_vf(unsigned int gt, unsigned int vf_id,
+					 const struct drm_xe_engine_class_instance *eci,
+					 const char *event)
+{
+	return perf_get_event_config(gt, eci, event) |
+	       perf_add_format_config("function", vf_id);
+}
+
+static double expected_total_tick_weight(const struct vf_config *config)
+{
+	return config->sched_params.exec_quantum_ms;
+}
+
+static double expected_throughput_weight(const struct vf_config *config)
+{
+	if (!config->run_workload)
+		return 0.0;
+
+	return config->sched_params.exec_quantum_ms;
+}
+
+static void init_perf_counters(int pf_fd,
+			       const struct drm_xe_engine_class_instance *eci,
+			       const struct vf_config *configs,
+			       size_t num_configs,
+			       struct perf_counters *counters)
+{
+	int leader = -1;
+
+	for (size_t i = 0; i < num_configs; i++) {
+		uint64_t config;
+
+		counters[i].pmu_fd[0] = -1;
+		counters[i].pmu_fd[1] = -1;
+
+		config = perf_get_event_config_vf(eci->gt_id, configs[i].vf_id, eci,
+						  "engine-active-ticks");
+		counters[i].pmu_fd[0] = perf_open_group(pf_fd, config, leader);
+		if (leader < 0)
+			leader = counters[i].pmu_fd[0];
+
+		config = perf_get_event_config_vf(eci->gt_id, configs[i].vf_id, eci,
+						  "engine-total-ticks");
+		counters[i].pmu_fd[1] = perf_open_group(pf_fd, config, leader);
+	}
+}
+
+static void fini_perf_counters(struct perf_counters *counters,
+			       size_t num_configs)
+{
+	for (size_t i = 0; i < num_configs; i++) {
+		if (counters[i].pmu_fd[0] >= 0)
+			close(counters[i].pmu_fd[0]);
+		if (counters[i].pmu_fd[1] >= 0)
+			close(counters[i].pmu_fd[1]);
+	}
+}
+
+static uint64_t start_perf_counters(struct perf_counters *counters,
+				    size_t num_configs)
+{
+	uint64_t values[2 * num_configs];
+
+	perf_read_values(counters[0].pmu_fd[0], 2 * num_configs, values);
+
+	for (size_t i = 0; i < num_configs; i++) {
+		counters[i].before[0] = values[2 * i];
+		counters[i].before[1] = values[2 * i + 1];
+	}
+
+	return current_timestamp_ns();
+}
+
+static void
+init_expected_runtime_metrics(const struct vf_config *configs,
+			      size_t num_configs,
+			      struct runtime_metrics *metrics)
+{
+	double total_expected_total_tick_weight = 0.0;
+	double total_expected_throughput_weight = 0.0;
+
+	for (size_t i = 0; i < num_configs; i++) {
+		total_expected_total_tick_weight += expected_total_tick_weight(&configs[i]);
+		total_expected_throughput_weight += expected_throughput_weight(&configs[i]);
+	}
+
+	for (size_t i = 0; i < num_configs; i++) {
+		metrics[i].vf_id = configs[i].vf_id;
+		metrics[i].expected_throughput_share = total_expected_throughput_weight ?
+			expected_throughput_weight(&configs[i]) /
+			total_expected_throughput_weight : 0.0;
+		metrics[i].expected_total_tick_share = total_expected_total_tick_weight ?
+			expected_total_tick_weight(&configs[i]) /
+			total_expected_total_tick_weight : 0.0;
+		metrics[i].expected_active_to_total_ratio =
+			configs[i].sched_params.priority == XE_SRIOV_SCHED_PRIORITY_NORMAL ?
+				(configs[i].run_workload ? 1.0 : 0.0) :
+				(metrics[i].expected_total_tick_share ?
+				 metrics[i].expected_throughput_share /
+				 metrics[i].expected_total_tick_share : 0.0);
+	}
+}
+
+static void compute_perf_metrics(const struct vf_config *configs,
+				 const struct perf_counters *counters,
+				 size_t num_configs,
+				 struct runtime_metrics *metrics)
+{
+	uint64_t total_engine_total_ticks = 0;
+
+	init_expected_runtime_metrics(configs, num_configs, metrics);
+
+	for (size_t i = 0; i < num_configs; i++) {
+		metrics[i].engine_active_ticks = counters[i].after[0] - counters[i].before[0];
+		metrics[i].engine_total_ticks = counters[i].after[1] - counters[i].before[1];
+		total_engine_total_ticks += metrics[i].engine_total_ticks;
+	}
+
+	for (size_t i = 0; i < num_configs; i++) {
+		metrics[i].active_to_total_ratio = metrics[i].engine_total_ticks ?
+			(double)metrics[i].engine_active_ticks /
+			metrics[i].engine_total_ticks : 0.0;
+		metrics[i].measured_total_tick_share = total_engine_total_ticks ?
+			(double)metrics[i].engine_total_ticks /
+			total_engine_total_ticks : 0.0;
+
+		igt_info("%s actual={active_ticks=%" PRIu64 ",total_ticks=%" PRIu64
+			 ",active/total=%.4f,total_share=%.4f} "
+			 "expected={active/total=%.4f,total_share=%.4f,throughput_share=%.4f}\n",
+			 igt_sriov_func_str(configs[i].vf_id),
+			 metrics[i].engine_active_ticks, metrics[i].engine_total_ticks,
+			 metrics[i].active_to_total_ratio,
+			 metrics[i].measured_total_tick_share,
+			 metrics[i].expected_active_to_total_ratio,
+			 metrics[i].expected_total_tick_share,
+			 metrics[i].expected_throughput_share);
+	}
+}
+
+static uint64_t stop_perf_counters(const struct vf_config *configs,
+				   struct perf_counters *counters,
+				   size_t num_configs,
+				   struct runtime_metrics *metrics)
+{
+	uint64_t end_timestamp = current_timestamp_ns();
+	uint64_t values[2 * num_configs];
+
+	perf_read_values(counters[0].pmu_fd[0], 2 * num_configs, values);
+
+	for (size_t i = 0; i < num_configs; i++) {
+		counters[i].after[0] = values[2 * i];
+		counters[i].after[1] = values[2 * i + 1];
+	}
+
+	compute_perf_metrics(configs, counters, num_configs, metrics);
+
+	return end_timestamp;
+}
+
+static void init_vf_configs_from_set(int pf_fd,
+				     const struct subm_set *set,
+				     struct vf_config *configs)
+{
+	const struct drm_xe_engine_class_instance *eci = &set->data[0].subm.hwe;
+
+	for (int n = 0; n < set->ndata; ++n) {
+		const struct subm *subm = &set->data[n].subm;
+		const int vf_num = subm->vf_num;
+
+		igt_assert_eq(subm->hwe.gt_id, eci->gt_id);
+		igt_assert_eq(subm->hwe.engine_class, eci->engine_class);
+		igt_assert_eq(subm->hwe.engine_instance, eci->engine_instance);
+		configs[n] = (struct vf_config) {
+			.vf_id = vf_num,
+			.sched_params = {
+				.exec_quantum_ms = xe_sriov_admin_get_exec_quantum_ms(pf_fd,
+								      vf_num),
+				.preempt_timeout_us = xe_sriov_admin_get_preempt_timeout_us(pf_fd,
+									    vf_num),
+				.priority = xe_sriov_admin_get_sched_priority(pf_fd, vf_num, NULL),
+			},
+			.run_workload = true,
+		};
+	}
+}
+
+static unsigned int count_window_completions(const struct subm_stats *stats,
+					     uint64_t window_start,
+					     uint64_t window_end)
+{
+	unsigned int completions = 0;
+
+	for (int i = 0; i < stats->samples.n_values; i++) {
+		uint64_t cts = stats->complete_ts[i];
+
+		if (cts >= window_start && cts <= window_end)
+			completions++;
+	}
+
+	return completions;
+}
+
+static void compute_measured_throughput_share(const struct subm_set *set,
+					      uint64_t window_start,
+					      uint64_t window_end,
+					      struct runtime_metrics *metrics)
+{
+	unsigned int completions[set->ndata];
+	unsigned int total_completions = 0;
+
+	for (int n = 0; n < set->ndata; ++n) {
+		completions[n] = count_window_completions(&set->data[n].stats,
+							  window_start,
+							  window_end);
+		total_completions += completions[n];
+	}
+
+	for (int n = 0; n < set->ndata; ++n) {
+		metrics[n].measured_throughput_share = total_completions ?
+			(double)completions[n] / total_completions : 0.0;
+	}
+}
+
+static void compute_concurrent_rate_share(const struct subm_set *set,
+					  struct runtime_metrics *metrics)
+{
+	double total_rate = 0.0;
+
+	for (int n = 0; n < set->ndata; ++n)
+		total_rate += set->data[n].stats.concurrent_rate;
+
+	for (int n = 0; n < set->ndata; ++n) {
+		metrics[n].measured_throughput_share = total_rate ?
+			set->data[n].stats.concurrent_rate / total_rate : 0.0;
+	}
+}
+
+static void run_subm_set_and_collect_metrics(int pf_fd,
+					     struct subm_set *set,
+					     struct vf_config *vf_configs,
+					     struct runtime_metrics *metrics,
+					     bool verify_with_perf_counters,
+					     uint64_t *measurement_start_ns,
+					     uint64_t *measurement_end_ns)
+{
+	struct perf_counters *perf_counters = NULL;
+	const struct drm_xe_engine_class_instance *eci = &set->data[0].subm.hwe;
+
+	init_vf_configs_from_set(pf_fd, set, vf_configs);
+	init_expected_runtime_metrics(vf_configs, set->ndata, metrics);
+
+	if (verify_with_perf_counters) {
+		perf_counters = calloc(set->ndata, sizeof(*perf_counters));
+		igt_assert(perf_counters);
+		init_perf_counters(pf_fd, eci,
+				   vf_configs, set->ndata, perf_counters);
+		*measurement_start_ns = start_perf_counters(perf_counters,
+							    set->ndata);
+	}
+
+	subm_set_dispatch_and_wait_threads(set);
+
+	if (verify_with_perf_counters) {
+		*measurement_end_ns = stop_perf_counters(vf_configs,
+							 perf_counters,
+							 set->ndata,
+							 metrics);
+		fini_perf_counters(perf_counters, set->ndata);
+		free(perf_counters);
+	}
+
+	subm_set_close_handles(set);
+	compute_common_time_frame_stats(set);
+	compute_concurrent_rate_share(set, metrics);
+
+	if (verify_with_perf_counters)
+		compute_measured_throughput_share(set,
+						  *measurement_start_ns,
+						  *measurement_end_ns,
+						  metrics);
+}
+
+static void assert_share_matches_expected(const struct runtime_metrics *metrics,
+					  size_t num_metrics,
+					  double tolerance,
+					  bool use_total_tick_share)
+{
+	for (size_t n = 0; n < num_metrics; ++n) {
+		double measured_share = use_total_tick_share ?
+			metrics[n].measured_total_tick_share :
+			metrics[n].measured_throughput_share;
+		double expected_share = use_total_tick_share ?
+			metrics[n].expected_total_tick_share :
+			metrics[n].expected_throughput_share;
+		const char *share_name = use_total_tick_share ?
+			"total tick share" : "throughput share";
+
+		igt_assert_f(check_within_epsilon(measured_share,
+						  expected_share,
+						  tolerance),
+			     "%s=%0.4f not within +-%.0f%% of expected=%0.4f for %s\n",
+			     share_name, measured_share, tolerance * 100,
+			     expected_share,
+			     igt_sriov_func_str(metrics[n].vf_id));
+	}
+}
+
+static void assert_throughput_share_matches_total_tick(const struct runtime_metrics *metrics,
+						       size_t num_metrics,
+						       double tolerance)
+{
+	for (size_t n = 0; n < num_metrics; ++n) {
+		double expected_ratio = metrics[n].expected_total_tick_share ?
+			metrics[n].expected_throughput_share /
+			metrics[n].expected_total_tick_share : 0.0;
+		double expected_throughput_share =
+			metrics[n].measured_total_tick_share * expected_ratio;
+
+		assert_within_epsilon(metrics[n].measured_throughput_share,
+				      expected_throughput_share,
+				      tolerance);
+	}
+}
+
+static void warn_active_ticks_mismatch(const struct runtime_metrics *metrics,
+				       size_t num_metrics,
+				       double tolerance)
+{
+	for (size_t n = 0; n < num_metrics; ++n) {
+		igt_warn_on_f(!check_within_epsilon(metrics[n].active_to_total_ratio,
+						    metrics[n].expected_active_to_total_ratio,
+						    tolerance),
+			      "active/total=%0.4f not within +-%.0f%% of expected=%0.4f for %s\n",
+			      metrics[n].active_to_total_ratio, tolerance * 100,
+			      metrics[n].expected_active_to_total_ratio,
+			      igt_sriov_func_str(metrics[n].vf_id));
+	}
+}
+
+static void verify_applied_scheduling_behavior(int pf_fd,
+					       const uint8_t *vf_ids,
+					       size_t num_functions,
+					       const struct subm_opts *opts,
+					       bool verify_with_perf_counters,
+					       const struct drm_xe_engine_class_instance *eci,
+					       const struct job_sched_params *job_sched_params)
 {
 	struct subm_set set_ = {}, *set = &set_;
-	uint8_t vf_ids[num_vfs + 1 /*PF*/];
-	uint32_t job_timeout_ms = sysfs_get_job_timeout_ms(pf_fd, &xe_engine(pf_fd, 0)->instance);
-	struct job_sched_params job_sched_params = prepare_job_sched_params(num_vfs + 1,
-									    job_timeout_ms,
-									    opts);
-	const unsigned int k = select_inflight_k(job_sched_params.duration_ms,
-						 opts->inflight, false);
+	struct vf_config *vf_configs = NULL;
+	struct runtime_metrics *metrics = NULL;
+	uint64_t measurement_start_ns = 0;
+	uint64_t measurement_end_ns = 0;
+	uint32_t job_timeout_ms = sysfs_get_job_timeout_ms(pf_fd, eci);
+	unsigned int k = select_inflight_k(job_sched_params->duration_ms,
+					   opts->inflight, false);
 
-	igt_info("eq=%ums pt=%uus duration=%ums repeats=%d inflight=%u num_vfs=%d job_timeout=%ums\n",
-		 job_sched_params.sched_params.exec_quantum_ms,
-		 job_sched_params.sched_params.preempt_timeout_us,
-		 job_sched_params.duration_ms, job_sched_params.num_repeats,
-		 k, num_vfs + 1, job_timeout_ms);
+	igt_info("eq=%ums pt=%uus prio=%s duration=%ums repeats=%d inflight=%u num_functions=%zu job_timeout=%ums\n",
+		 job_sched_params->sched_params.exec_quantum_ms,
+		 job_sched_params->sched_params.preempt_timeout_us,
+		 xe_sriov_sched_priority_to_string(job_sched_params->sched_params.priority),
+		 job_sched_params->duration_ms, job_sched_params->num_repeats,
+		 k, num_functions, job_timeout_ms);
 
-	init_vf_ids(vf_ids, ARRAY_SIZE(vf_ids),
-		    &(struct init_vf_ids_opts){ .shuffle = true,
-						.shuffle_pf = true });
-	xe_sriov_require_default_scheduling_attributes(pf_fd);
-	/* enable VFs */
-	igt_sriov_disable_driver_autoprobe(pf_fd);
-	igt_sriov_enable_vfs(pf_fd, num_vfs);
-	/* set scheduling params (PF and VFs) */
-	set_vfs_scheduling_params(pf_fd, num_vfs, &job_sched_params.sched_params);
-	/* probe VFs */
-	igt_sriov_enable_driver_autoprobe(pf_fd);
-	for (int vf = 1; vf <= num_vfs; ++vf)
-		igt_sriov_bind_vf_drm_driver(pf_fd, vf);
-
-	/* init subm_set */
-	subm_set_alloc_data(set, num_vfs + 1 /*PF*/);
+	subm_set_alloc_data(set, num_functions);
 	subm_set_init_sync_method(set, opts->sync_method);
+	vf_configs = calloc(set->ndata, sizeof(*vf_configs));
+	metrics = calloc(set->ndata, sizeof(*metrics));
+	igt_assert(vf_configs && metrics);
 
 	for (int n = 0; n < set->ndata; ++n) {
 		int vf_fd =
@@ -699,91 +1085,145 @@ static void throughput_ratio(int pf_fd, int num_vfs, const struct subm_opts *opt
 
 		igt_assert_fd(vf_fd);
 		set->data[n].opts = opts;
-		subm_init(&set->data[n].subm, vf_fd, vf_ids[n], 0,
-			  xe_engine(vf_fd, 0)->instance, k);
+		subm_init(&set->data[n].subm, vf_fd, vf_ids[n], 0, *eci, k);
 		subm_workload_init(&set->data[n].subm,
 				   &(struct subm_work_desc){
-					.duration_ms = job_sched_params.duration_ms,
+					.duration_ms = job_sched_params->duration_ms,
 					.preempt = true,
-					.repeats = job_sched_params.num_repeats });
+					.repeats = job_sched_params->num_repeats });
 		igt_stats_init_with_size(&set->data[n].stats.samples,
 					 set->data[n].subm.work.repeats);
 		set->data[n].stats.complete_ts = calloc(set->data[n].subm.work.repeats,
 							sizeof(uint64_t));
+		igt_assert(set->data[n].stats.complete_ts);
 		if (set->sync_method == SYNC_BARRIER)
 			set->data[n].barrier = &set->barrier;
 	}
 
-	/* dispatch spinners, wait for results */
-	subm_set_dispatch_and_wait_threads(set);
-	subm_set_close_handles(set);
+	run_subm_set_and_collect_metrics(pf_fd, set, vf_configs, metrics,
+					 verify_with_perf_counters,
+					 &measurement_start_ns,
+					 &measurement_end_ns);
 
-	/* verify results */
-	compute_common_time_frame_stats(set);
-	for (int n = 0; n < set->ndata; ++n) {
-		struct subm_stats *stats = &set->data[n].stats;
-		const double ref_rate = set->data[0].stats.concurrent_rate;
+	for (int n = 0; n < set->ndata; ++n)
+		igt_assert_eq(0, set->data[n].stats.num_early_finish);
 
-		igt_assert_eq(0, stats->num_early_finish);
-		if (!check_within_epsilon(stats->concurrent_rate, ref_rate,
-					  opts->outlier_treshold)) {
-			log_sample_values(set->data[0].subm.id,
-					  &set->data[0].stats,
-					  set->data[0].stats.concurrent_mean,
-					  opts->outlier_treshold);
-			log_sample_values(set->data[n].subm.id, stats,
-					  set->data[0].stats.concurrent_mean,
-					  opts->outlier_treshold);
-			igt_assert_f(false,
-				     "Throughput=%.3f execs/s not within +-%.0f%% of expected=%.3f execs/s\n",
-				     stats->concurrent_rate,
-				     opts->outlier_treshold * 100, ref_rate);
-		}
+	assert_share_matches_expected(metrics, set->ndata,
+				      opts->outlier_treshold, false);
+
+	if (verify_with_perf_counters) {
+		warn_active_ticks_mismatch(metrics, set->ndata,
+					   opts->outlier_treshold);
+		assert_share_matches_expected(metrics, set->ndata,
+					      opts->outlier_treshold, true);
+		assert_throughput_share_matches_total_tick(metrics,
+							   set->ndata,
+							   opts->outlier_treshold);
 	}
 
-	/* cleanup */
+	free(vf_configs);
+	free(metrics);
 	subm_set_fini(set);
-	__set_vfs_scheduling_params(pf_fd, num_vfs, &(struct vf_sched_params){});
-	xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
 }
 
 /**
- * SUBTEST: nonpreempt-engine-resets
+ * SUBTEST: equal-throughput-%s-priority
  * Description:
- *   Check all VFs running a non-preemptible workload with a duration
- *   exceeding the sum of its execution quantum and preemption timeout,
- *   will experience engine reset due to preemption timeout.
+ *   Check all VFs with same scheduling settings running same workload
+ *   achieve the same throughput.
+ *
+ * arg[1]:
+ *
+ * @normal: normal
+ * @low: low
  */
-static void nonpreempt_engine_resets(int pf_fd, int num_vfs,
-				     const struct subm_opts *opts)
+static void throughput_ratio(int pf_fd, int num_vfs, const struct subm_opts *opts,
+			     bool verify_with_perf_counters,
+			     struct job_sched_params *job_sched_params,
+			     enum xe_sriov_sched_priority priority,
+			     const struct drm_xe_engine_class_instance *eci)
 {
-	struct subm_set set_ = {}, *set = &set_;
-	uint32_t job_timeout_ms = sysfs_get_job_timeout_ms(pf_fd, &xe_engine(pf_fd, 0)->instance);
-	struct vf_sched_params vf_sched_params = prepare_vf_sched_params(num_vfs, 1,
-									 job_timeout_ms, opts);
-	uint64_t duration_ms = 2 * vf_sched_params.exec_quantum_ms +
-			       vf_sched_params.preempt_timeout_us / USEC_PER_MSEC;
-	int preemptible_end = 1;
 	uint8_t vf_ids[num_vfs + 1 /*PF*/];
-	const unsigned int k = select_inflight_k(duration_ms, opts->inflight, true);
 
-	igt_info("eq=%ums pt=%uus duration=%" PRIu64 "ms inflight=%u num_vfs=%d job_timeout=%ums\n",
-		 vf_sched_params.exec_quantum_ms, vf_sched_params.preempt_timeout_us,
-		 duration_ms, k, num_vfs, job_timeout_ms);
+	igt_assert(job_sched_params);
+
+	if (!job_sched_params->num_repeats) {
+		uint32_t job_timeout_ms = sysfs_get_job_timeout_ms(pf_fd, eci);
+
+		*job_sched_params = prepare_job_sched_params(num_vfs + 1,
+							     job_timeout_ms,
+							     opts, priority);
+		xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
+		set_vfs_scheduling_params(pf_fd, num_vfs,
+					  &job_sched_params->sched_params);
+		igt_sriov_enable_driver_autoprobe(pf_fd);
+		igt_sriov_enable_vfs(pf_fd, num_vfs);
+	}
 
 	init_vf_ids(vf_ids, ARRAY_SIZE(vf_ids),
 		    &(struct init_vf_ids_opts){ .shuffle = true,
 						.shuffle_pf = true });
-	xe_sriov_require_default_scheduling_attributes(pf_fd);
-	/* enable VFs */
-	igt_sriov_disable_driver_autoprobe(pf_fd);
-	igt_sriov_enable_vfs(pf_fd, num_vfs);
-	/* set scheduling params (PF and VFs) */
-	set_vfs_scheduling_params(pf_fd, num_vfs, &vf_sched_params);
-	/* probe VFs */
-	igt_sriov_enable_driver_autoprobe(pf_fd);
-	for (int vf = 1; vf <= num_vfs; ++vf)
-		igt_sriov_bind_vf_drm_driver(pf_fd, vf);
+
+	verify_applied_scheduling_behavior(pf_fd, vf_ids, ARRAY_SIZE(vf_ids), opts,
+					   verify_with_perf_counters, eci,
+					   job_sched_params);
+}
+
+/**
+ * SUBTEST: nonpreempt-engine-resets-%s-priority
+ * Description:
+ *   Check all VFs running a non-preemptible workload with a duration
+ *   exceeding the sum of its execution quantum and preemption timeout,
+ *   will experience engine reset due to preemption timeout.
+ *
+ * arg[1]:
+ *
+ * @normal: normal
+ * @low: low
+ */
+static void nonpreempt_engine_resets(int pf_fd, int num_vfs,
+				     const struct subm_opts *opts,
+				     struct job_sched_params *job_sched_params,
+				     enum xe_sriov_sched_priority priority,
+				     const struct drm_xe_engine_class_instance *eci)
+{
+	struct subm_set set_ = {}, *set = &set_;
+	uint32_t job_timeout_ms = sysfs_get_job_timeout_ms(pf_fd, eci);
+	int preemptible_end = 1;
+	uint8_t vf_ids[num_vfs + 1 /*PF*/];
+	unsigned int k;
+
+	igt_assert(job_sched_params);
+
+	if (!job_sched_params->num_repeats) {
+		struct vf_sched_params vf_sched_params = prepare_vf_sched_params(num_vfs, 1,
+										 job_timeout_ms,
+										 opts,
+										 priority);
+
+		*job_sched_params = (struct job_sched_params) {
+			.sched_params = vf_sched_params,
+			.duration_ms = 2 * vf_sched_params.exec_quantum_ms +
+				       vf_sched_params.preempt_timeout_us / USEC_PER_MSEC,
+			.num_repeats = 1,
+		};
+		xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
+		set_vfs_scheduling_params(pf_fd, num_vfs,
+					  &job_sched_params->sched_params);
+		igt_sriov_enable_driver_autoprobe(pf_fd);
+		igt_sriov_enable_vfs(pf_fd, num_vfs);
+	}
+	k = select_inflight_k(job_sched_params->duration_ms, opts->inflight, true);
+
+	igt_info("eq=%ums pt=%uus prio=%s duration=%dms inflight=%u num_functions=%d job_timeout=%ums\n",
+		 job_sched_params->sched_params.exec_quantum_ms,
+		 job_sched_params->sched_params.preempt_timeout_us,
+		 xe_sriov_sched_priority_to_string(job_sched_params->sched_params.priority),
+		 job_sched_params->duration_ms, k, num_vfs + 1, job_timeout_ms);
+
+	init_vf_ids(vf_ids, ARRAY_SIZE(vf_ids),
+		    &(struct init_vf_ids_opts){ .shuffle = true,
+						.shuffle_pf = true });
 
 	/* init subm_set */
 	subm_set_alloc_data(set, num_vfs + 1 /*PF*/);
@@ -798,10 +1238,10 @@ static void nonpreempt_engine_resets(int pf_fd, int num_vfs,
 		igt_assert_fd(vf_fd);
 		set->data[n].opts = opts;
 		subm_init(&set->data[n].subm, vf_fd, vf_ids[n], 0,
-			  xe_engine(vf_fd, 0)->instance, k);
+			  *eci, k);
 		subm_workload_init(&set->data[n].subm,
 				   &(struct subm_work_desc){
-					.duration_ms = duration_ms,
+					.duration_ms = job_sched_params->duration_ms,
 					.preempt = (n < preemptible_end),
 					.repeats = MIN_NUM_REPEATS });
 		igt_stats_init_with_size(&set->data[n].stats.samples,
@@ -829,8 +1269,126 @@ static void nonpreempt_engine_resets(int pf_fd, int num_vfs,
 
 	/* cleanup */
 	subm_set_fini(set);
-	__set_vfs_scheduling_params(pf_fd, num_vfs, &(struct vf_sched_params){});
-	xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
+}
+
+static struct job_sched_params
+prepare_default_enabled_job_sched_params(int pf_fd,
+					 const uint8_t *vf_ids,
+					 size_t num_functions,
+					 int job_timeout_ms)
+{
+	struct job_sched_params params = { };
+	uint32_t min_exec_quantum_ms = UINT32_MAX;
+
+	params.sched_params = (struct vf_sched_params) {
+		.exec_quantum_ms = xe_sriov_admin_get_exec_quantum_ms(pf_fd, vf_ids[0]),
+		.preempt_timeout_us = xe_sriov_admin_get_preempt_timeout_us(pf_fd, vf_ids[0]),
+		.priority = xe_sriov_admin_get_sched_priority(pf_fd, vf_ids[0], NULL),
+	};
+
+	for (size_t n = 0; n < num_functions; ++n) {
+		uint32_t exec_quantum_ms =
+			xe_sriov_admin_get_exec_quantum_ms(pf_fd, vf_ids[n]);
+
+		min_exec_quantum_ms = min(min_exec_quantum_ms,
+					  exec_quantum_ms);
+	}
+
+	params.duration_ms = calculate_job_duration_ms(min_exec_quantum_ms);
+	params.num_repeats = adjust_num_repeats(params.duration_ms, num_functions);
+
+	igt_require_f(params.duration_ms +
+		      (num_functions - 1) * params.sched_params.exec_quantum_ms <=
+		      job_timeout_ms,
+		      "Default scheduling eq=%ums across %zu functions exceeds job timeout=%dms\n",
+		      params.sched_params.exec_quantum_ms, num_functions, job_timeout_ms);
+
+	return params;
+}
+
+static void validate_default_enabled_sched_params(int pf_fd,
+						  const uint8_t *vf_ids,
+						  size_t num_functions)
+{
+	for (size_t n = 0; n < num_functions; ++n) {
+		uint32_t exec_quantum_ms =
+			xe_sriov_admin_get_exec_quantum_ms(pf_fd, vf_ids[n]);
+		uint32_t preempt_timeout_us =
+			xe_sriov_admin_get_preempt_timeout_us(pf_fd, vf_ids[n]);
+		enum xe_sriov_sched_priority priority =
+			xe_sriov_admin_get_sched_priority(pf_fd, vf_ids[n], NULL);
+
+		igt_require_f(exec_quantum_ms > 0,
+			      "%s exec_quantum_ms stayed at 0 after enabling VFs\n",
+			      igt_sriov_func_str(vf_ids[n]));
+		igt_require_f(preempt_timeout_us > 0,
+			      "%s preempt_timeout_us stayed at 0 after enabling VFs\n",
+			      igt_sriov_func_str(vf_ids[n]));
+		igt_warn_on_f(priority != XE_SRIOV_SCHED_PRIORITY_LOW,
+			      "%s expected LOW sched_priority after enabling VFs, got %s\n",
+			      igt_sriov_func_str(vf_ids[n]),
+			      xe_sriov_sched_priority_to_string(priority));
+	}
+}
+
+static void ensure_enabled_vfs(int pf_fd, int num_vfs)
+{
+	unsigned int enabled_vfs = igt_sriov_get_enabled_vfs(pf_fd);
+
+	if (enabled_vfs && enabled_vfs != (unsigned int)num_vfs) {
+		xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
+		enabled_vfs = 0;
+	}
+
+	if (!enabled_vfs) {
+		xe_sriov_require_default_scheduling_attributes(pf_fd);
+		igt_sriov_enable_driver_autoprobe(pf_fd);
+		igt_sriov_enable_vfs(pf_fd, num_vfs);
+	}
+}
+
+/**
+ * SUBTEST: default-enabled-fair-scheduling
+ * Description:
+ *   Check PF and enabled VFs keep fair scheduling using the driver-applied
+ *   default scheduling settings established when VFs are enabled.
+ */
+static void default_enabled_fair_scheduling(int pf_fd, int num_vfs,
+					    const struct subm_opts *opts,
+					    bool verify_with_perf_counters,
+					    const struct drm_xe_engine_class_instance *eci)
+{
+	uint8_t vf_ids[num_vfs + 1 /*PF*/];
+	uint32_t job_timeout_ms = sysfs_get_job_timeout_ms(pf_fd, eci);
+	struct job_sched_params job_sched_params;
+
+	ensure_enabled_vfs(pf_fd, num_vfs);
+
+	init_vf_ids(vf_ids, ARRAY_SIZE(vf_ids),
+		    &(struct init_vf_ids_opts){ .shuffle = true,
+						.shuffle_pf = true });
+	validate_default_enabled_sched_params(pf_fd, vf_ids, ARRAY_SIZE(vf_ids));
+	job_sched_params = prepare_default_enabled_job_sched_params(pf_fd, vf_ids,
+								    ARRAY_SIZE(vf_ids),
+								    job_timeout_ms);
+
+	verify_applied_scheduling_behavior(pf_fd, vf_ids, ARRAY_SIZE(vf_ids), opts,
+					   verify_with_perf_counters, eci,
+					   &job_sched_params);
+}
+
+static bool skip_visited_gt(bool extended_scope, uint64_t *visited_gts,
+			    unsigned short gt_id)
+{
+	if (extended_scope)
+		return false;
+
+	if (*visited_gts & (1ULL << gt_id))
+		return true;
+
+	*visited_gts |= (1ULL << gt_id);
+
+	return false;
 }
 
 static struct subm_opts subm_opts = {
@@ -902,39 +1460,167 @@ int igt_main_args("", long_opts, help_str, subm_opts_handler, NULL)
 {
 	int pf_fd;
 	bool autoprobe;
+	bool has_perf_events;
+	struct drm_xe_engine_class_instance *eci;
+	unsigned short ecls;
 
 	igt_fixture() {
 		pf_fd = drm_open_driver(DRIVER_XE);
 		igt_require(igt_sriov_is_pf(pf_fd));
 		igt_require(igt_sriov_get_enabled_vfs(pf_fd) == 0);
 		igt_require(xe_sriov_admin_is_present(pf_fd));
+		igt_sriov_install_exit_handler(pf_fd,
+					       xe_sriov_admin_exit_cleanup_restore_defaults,
+					       NULL);
 		autoprobe = igt_sriov_is_driver_autoprobe_enabled(pf_fd);
 		xe_sriov_require_default_scheduling_attributes(pf_fd);
+		xe_perf_device(pf_fd, perf_device, sizeof(perf_device));
+		has_perf_events = has_perf_event(perf_device, "engine-active-ticks") &&
+				  has_perf_event(perf_device, "engine-total-ticks");
 	}
 
-	igt_describe("Check VFs achieve equal throughput");
-	igt_subtest_with_dynamic("equal-throughput") {
+	igt_describe("Check PF and VFs keep fair scheduling using driver defaults applied on VF enable");
+	igt_subtest_with_dynamic("default-enabled-fair-scheduling") {
 		if (extended_scope)
 			for_each_sriov_num_vfs(pf_fd, vf)
-				igt_dynamic_f("numvfs-%d", vf)
-					throughput_ratio(pf_fd, vf, &subm_opts);
+				xe_for_each_engine(pf_fd, eci) {
+					ecls = eci->engine_class;
+					igt_dynamic_f("numvfs-%d-gt%u-%s%u", vf,
+						      eci->gt_id,
+						      xe_engine_class_short_string(ecls),
+						      eci->engine_instance)
+						default_enabled_fair_scheduling(pf_fd, vf,
+										&subm_opts,
+										has_perf_events,
+										eci);
+				}
 
-		for_random_sriov_vf(pf_fd, vf)
-			igt_dynamic("numvfs-random")
-				throughput_ratio(pf_fd, vf, &subm_opts);
+		for_random_sriov_vf(pf_fd, vf) {
+			uint64_t visited_gts = 0;
+
+			xe_for_each_engine(pf_fd, eci) {
+				if (skip_visited_gt(extended_scope, &visited_gts,
+						    eci->gt_id))
+					continue;
+
+				igt_dynamic_f("numvfs-random-gt%u-%s%u",
+					      eci->gt_id,
+					      xe_engine_class_short_string(eci->engine_class),
+					      eci->engine_instance)
+					default_enabled_fair_scheduling(pf_fd, vf, &subm_opts,
+									has_perf_events,
+									eci);
+			}
+		}
 	}
 
-	igt_describe("Check VFs experience engine reset due to preemption timeout");
-	igt_subtest_with_dynamic("nonpreempt-engine-resets") {
-		if (extended_scope)
-			for_each_sriov_num_vfs(pf_fd, vf)
-				igt_dynamic_f("numvfs-%d", vf)
-					nonpreempt_engine_resets(pf_fd, vf,
-								 &subm_opts);
+	igt_fixture() {
+		xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
+	}
 
-		for_random_sriov_vf(pf_fd, vf)
-			igt_dynamic("numvfs-random")
-				nonpreempt_engine_resets(pf_fd, vf, &subm_opts);
+	for (enum xe_sriov_sched_priority priority = XE_SRIOV_SCHED_PRIORITY_LOW;
+	     priority <= XE_SRIOV_SCHED_PRIORITY_NORMAL;
+	     priority++) {
+		igt_describe_f("Check VFs achieve equal throughput with %s priority provisioning applied before VF enable on each selected engine",
+			       xe_sriov_sched_priority_to_string(priority));
+		igt_subtest_with_dynamic_f("equal-throughput-%s-priority",
+					   xe_sriov_sched_priority_to_string(priority)) {
+			if (extended_scope)
+				for_each_sriov_num_vfs(pf_fd, vf) {
+					struct job_sched_params job_sched_params = { };
+
+					xe_for_each_engine(pf_fd, eci) {
+						ecls = eci->engine_class;
+						igt_dynamic_f("numvfs-%d-gt%u-%s%u", vf,
+							      eci->gt_id,
+							      xe_engine_class_short_string(ecls),
+							      eci->engine_instance)
+							throughput_ratio(pf_fd, vf, &subm_opts,
+									 has_perf_events,
+									 &job_sched_params,
+									 priority, eci);
+					}
+				}
+
+			for_random_sriov_vf(pf_fd, vf) {
+				struct job_sched_params job_sched_params = { };
+				uint64_t visited_gts = 0;
+
+				xe_for_each_engine(pf_fd, eci) {
+					if (skip_visited_gt(extended_scope, &visited_gts,
+							    eci->gt_id))
+						continue;
+
+					ecls = eci->engine_class;
+					igt_dynamic_f("numvfs-random-gt%u-%s%u",
+						      eci->gt_id,
+						      xe_engine_class_short_string(ecls),
+						      eci->engine_instance)
+						throughput_ratio(pf_fd, vf, &subm_opts,
+								 has_perf_events,
+								 &job_sched_params,
+								 priority, eci);
+				}
+			}
+		}
+
+		igt_fixture() {
+			__set_vfs_scheduling_params(pf_fd, igt_sriov_get_total_vfs(pf_fd),
+						    &(struct vf_sched_params){});
+			xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
+		}
+	}
+
+	for (enum xe_sriov_sched_priority priority = XE_SRIOV_SCHED_PRIORITY_LOW;
+	     priority <= XE_SRIOV_SCHED_PRIORITY_NORMAL;
+	     priority++) {
+		igt_describe("Check VFs experience engine reset due to preemption timeout on each selected engine");
+		igt_subtest_with_dynamic_f("nonpreempt-engine-resets-%s-priority",
+					   xe_sriov_sched_priority_to_string(priority)) {
+			if (extended_scope)
+				for_each_sriov_num_vfs(pf_fd, vf) {
+					struct job_sched_params job_sched_params = { };
+
+					xe_for_each_engine(pf_fd, eci) {
+						ecls = eci->engine_class;
+						igt_dynamic_f("numvfs-%d-gt%u-%s%u", vf,
+							      eci->gt_id,
+							      xe_engine_class_short_string(ecls),
+							      eci->engine_instance)
+							nonpreempt_engine_resets(pf_fd, vf,
+										 &subm_opts,
+										 &job_sched_params,
+										 priority,
+										 eci);
+					}
+				}
+
+			for_random_sriov_vf(pf_fd, vf) {
+				struct job_sched_params job_sched_params = { };
+				uint64_t visited_gts = 0;
+
+				xe_for_each_engine(pf_fd, eci) {
+					if (skip_visited_gt(extended_scope, &visited_gts,
+							    eci->gt_id))
+						continue;
+
+					ecls = eci->engine_class;
+					igt_dynamic_f("numvfs-random-gt%u-%s%u",
+						      eci->gt_id,
+						      xe_engine_class_short_string(ecls),
+						      eci->engine_instance)
+						nonpreempt_engine_resets(pf_fd, vf, &subm_opts,
+									 &job_sched_params,
+									 priority, eci);
+				}
+			}
+		}
+
+		igt_fixture() {
+			__set_vfs_scheduling_params(pf_fd, igt_sriov_get_total_vfs(pf_fd),
+						    &(struct vf_sched_params){});
+			xe_sriov_disable_vfs_restore_auto_provisioning(pf_fd);
+		}
 	}
 
 	igt_fixture() {
@@ -952,6 +1638,7 @@ int igt_main_args("", long_opts, help_str, subm_opts_handler, NULL)
 			       "Failed to restore sriov_drivers_autoprobe value\n");
 		igt_abort_on_f(ret,
 			       "Failed to restore scheduling params\n");
+		igt_sriov_clear_exit_handler();
 		drm_close_driver(pf_fd);
 	}
 }

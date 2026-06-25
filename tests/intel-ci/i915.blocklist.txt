@@ -110,6 +110,10 @@ igt@v3d.*
 igt@amdgpu.*
 igt@kms_async_flips@overlay-atomic
 ###############################################
+# Apple
+###############################################
+igt@asahi.*
+###############################################
 # VMware
 ###############################################
 igt@vmwgfx.*
@@ -206,4 +210,6 @@ igt@kms_color_pipeline@plane-lut3d-green-only
 ##################################################################
 igt@kms_frontbuffer_tracking@.*a(bgr|rgb)161616f.*
 igt@kms_flip_scaled_crc@.*linear-reflect-x
+igt@kms_pm_dc@dc3co-.*
+igt@kms_vrr@lobf-dc3co
 ##################################################################
