@@ -32,11 +32,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include <assert.h>
 #include <limits.h>
 
 #include <xf86drmMode.h>
 
+#include "igt_core.h"
 #include "igt_fb.h"
 #include "ioctl_wrappers.h"
 
@@ -425,6 +427,12 @@ typedef struct {
 
 } igt_colorop_t;
 
+struct igt_format_mods {
+	uint64_t *modifiers;
+	uint32_t *formats;
+	int count;
+};
+
 typedef struct _igt_plane {
 	/*< private >*/
 	igt_crtc_t *crtc;
@@ -455,13 +463,8 @@ typedef struct _igt_plane {
 	uint32_t props[IGT_NUM_PLANE_PROPS];
 	uint64_t values[IGT_NUM_PLANE_PROPS];
 
-	uint64_t *modifiers;
-	uint32_t *formats;
-	int format_mod_count;
-
-	uint64_t *async_modifiers;
-	uint32_t *async_formats;
-	int async_format_mod_count;
+	struct igt_format_mods format_mods;
+	struct igt_format_mods format_mods_async;
 
 	igt_colorop_t *color_pipelines[IGT_NUM_PLANE_COLOR_PIPELINES];
 	int num_color_pipelines;
@@ -535,9 +538,8 @@ struct _igt_display {
 	bool has_plane_color_pipeline;
 	bool first_commit;
 
-	uint64_t *modifiers;
-	uint32_t *formats;
-	int format_mod_count;
+	struct igt_format_mods format_mods;
+	struct igt_format_mods format_mods_async;
 };
 
 typedef struct {
@@ -673,6 +675,27 @@ static inline bool igt_output_is_connected(igt_output_t *output)
 }
 
 /**
+ * igt_output_matches_connector_filter:
+ * @output: #igt_output_t to check.
+ *
+ * Checks whether the given @output passes the global connector filter set via
+ * the '--connector' command line option (or the 'IGT_CONNECTOR' environment
+ * variable). The match is done with strstr(), so e.g. "HDMI" matches all HDMI
+ * connectors.
+ *
+ * Returns: True if no filter is set or the @output's name contains the filter
+ * string, otherwise False.
+ */
+static inline bool igt_output_matches_connector_filter(igt_output_t *output)
+{
+	if (!igt_connector_filter)
+		return true;
+
+	return output->name &&
+	       strstr(output->name, igt_connector_filter);
+}
+
+/**
  * igt_crtc_connector_valid:
  * @crtc: CRTC to check.
  * @output: #igt_output_t to check.
@@ -682,6 +705,7 @@ static inline bool igt_output_is_connected(igt_output_t *output)
 static inline bool igt_crtc_connector_valid(igt_crtc_t *crtc, igt_output_t *output)
 {
 	return igt_output_is_connected(output) &&
+		igt_output_matches_connector_filter(output) &&
 		output->config.valid_crtc_index_mask & (1 << crtc->crtc_index);
 }
 
@@ -708,7 +732,8 @@ static inline bool igt_crtc_connector_valid(igt_crtc_t *crtc, igt_output_t *outp
  */
 #define for_each_connected_output(display, output)		\
 	for_each_output((display), (output))	\
-		for_each_if ((igt_output_is_connected((output))))
+		for_each_if ((igt_output_is_connected((output))) && \
+			     igt_output_matches_connector_filter((output)))
 
 /**
  * for_each_disconnected_output:
@@ -829,6 +854,50 @@ igt_output_crtc_t *__igt_output_crtc_populate(igt_display_t *display,
 	for (int __i = 0; __i < (plane)->drm_plane->count_formats; __i++) \
 		for_each_if (((format) = (plane)->drm_plane->formats[__i], \
 			      1))
+
+/**
+ * for_each_format_and_modifier:
+ * @format_mods: a pointer to an #igt_format_mod structure
+ * @format: format iterator
+ * @modifier: modifier iterator
+ *
+ * This for loop iterates over all format+modifier combinations.
+ */
+#define for_each_format_and_modifier(format_mods, format, modifier) \
+	for (int igt_unique(__i) = 0; igt_unique(__i) < (format_mods)->count; igt_unique(__i)++) \
+		for_each_if ((assert_type((format), uint32_t), \
+			      assert_type((modifier), uint64_t), \
+			      (format) = (format_mods)->formats[igt_unique(__i)], \
+			      (modifier) = (format_mods)->modifiers[igt_unique(__i)], \
+			      1))
+
+/**
+ * for_each_format_with_modifier:
+ * @format_mods: a pointer to an #igt_format_mod structure
+ * @modifier: specified modifier
+ * @format: format iterator
+ *
+ * This for loop iterates over all formats supporting @modifier.
+ */
+#define for_each_format_with_modifier(format_mods, format, modifier) \
+	for (int igt_unique(__i) = 0; igt_unique(__i) < (format_mods)->count; igt_unique(__i)++) \
+		for_each_if ((assert_type((format), uint32_t), \
+			      (format) = (format_mods)->formats[igt_unique(__i)], \
+			      (modifier) == (format_mods)->modifiers[igt_unique(__i)]))
+
+/**
+ * for_each_modifier_with_format:
+ * @format_mods: a pointer to an #igt_format_mod structure
+ * @format: specified format
+ * @modifier: modifier iterator
+ *
+ * This for loop iterates over all modifiers supporting @format.
+ */
+#define for_each_modifier_with_format(format_mods, format, modifier) \
+	for (int igt_unique(__i) = 0; igt_unique(__i) < (format_mods)->count; igt_unique(__i)++) \
+		for_each_if ((assert_type((modifier), uint64_t), \
+			      (modifier) = (format_mods)->modifiers[igt_unique(__i)], \
+			      (format) == (format_mods)->formats[igt_unique(__i)]))
 
 #define IGT_FIXED(i,f)	((i) << 16 | (f))
 
@@ -1162,6 +1231,13 @@ bool igt_connector_event_detected(struct udev_monitor *mon, uint32_t conn_id,
 void igt_flush_uevents(struct udev_monitor *mon);
 void igt_cleanup_uevents(struct udev_monitor *mon);
 
+bool igt_format_mods_has_format_and_modifier(const struct igt_format_mods *format_mods,
+					     uint32_t format, uint64_t modifier);
+bool igt_format_mods_has_format(const struct igt_format_mods *format_mods,
+				uint32_t format);
+bool igt_format_mods_has_modifier(const struct igt_format_mods *format_mods,
+				  uint64_t modifier);
+
 bool igt_display_has_format_mod(igt_display_t *display, uint32_t format, uint64_t modifier);
 bool igt_plane_has_format_mod(igt_plane_t *plane, uint32_t format, uint64_t modifier);
 
@@ -1246,7 +1322,7 @@ bool igt_fit_modes_in_bw(igt_display_t *display);
 bool igt_has_lobf_debugfs(int drmfd, igt_output_t *output);
 bool igt_get_i915_edp_lobf_status(int drmfd, char *connector_name);
 bool igt_is_aux_less_alpm_enabled(int drmfd, char *connector_name);
-unsigned int igt_get_output_max_bpc(igt_output_t *output);
+bool igt_get_output_max_bpc(igt_output_t *output, unsigned int *maximum);
 unsigned int igt_get_crtc_current_bpc(igt_crtc_t *crtc);
 void igt_assert_output_bpc_equal(igt_crtc_t *crtc, igt_output_t *output,
 				 unsigned int bpc);
@@ -1263,13 +1339,14 @@ void igt_sort_connector_modes(drmModeConnector *connector,
 bool igt_max_bpc_constraint(igt_display_t *display, igt_crtc_t *crtc,
 			    igt_output_t *output, int bpc);
 int igt_get_max_dotclock(int fd);
+int intel_get_max_pipe_hdisplay(int drm_fd);
 int igt_get_max_cdclk(int fd);
 int igt_get_current_cdclk(int fd);
 bool igt_bigjoiner_possible(int drm_fd, drmModeModeInfo *mode, int max_dotclock);
 bool bigjoiner_mode_found(int drm_fd, drmModeConnector *connector,
 			  int max_dotclock, drmModeModeInfo *mode);
-bool max_non_joiner_mode_found(int drm_fd, drmModeConnector *connector,
-			       int max_dotclock, drmModeModeInfo *mode);
+bool intel_boundary_non_joiner_mode_found(int drm_fd, drmModeConnector *connector,
+					   int max_dotclock, drmModeModeInfo *mode);
 bool igt_is_joiner_enabled_for_pipe(int drmfd, enum pipe pipe);
 bool igt_ultrajoiner_possible(int drmfd, drmModeModeInfo *mode, int max_dotclock);
 bool ultrajoiner_mode_found(int drm_fd, drmModeConnector *connector,

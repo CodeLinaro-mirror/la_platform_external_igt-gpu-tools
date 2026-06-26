@@ -10,12 +10,12 @@ if libdrm_amdgpu.found()
 			  'amd_bo',
 			  'amd_bypass',
 			  'amd_color',
-                          'amd_cross_gpu_sync',
+			  'amd_cross_gpu_sync',
 			  'amd_cp_dma_misc',
 			  'amd_cs_nop',
 			  'amd_cursor_overlay',
 			  'amd_deadlock',
-                          'amd_dmabuf_unload',
+			  'amd_dmabuf_unload',
 			  'amd_dp_dsc',
 			  'amd_freesync_video_mode',
 			  'amd_fuzzing',
@@ -28,6 +28,7 @@ if libdrm_amdgpu.found()
 			  'amd_jpeg_dec',
 			  'amd_jpeg_queue',
 			  'amd_link_settings',
+			  'amd_lockdep',
 			  'amd_max_bpc',
 			  'amd_mem_leak',
 			  'amd_mode_switch',
@@ -50,10 +51,10 @@ if libdrm_amdgpu.found()
 			  'amd_mall',
 			  'amd_odm',
 			  'amd_subvp',
-			  'amd_vpe',
 			  'amd_mem',
 			  'amd_remote_mem',
                           'amd_userptr_invalidation',
+                          'amd_close_race',
 			]
 	if libdrm_amdgpu.version().version_compare('> 2.4.97')
 		amdgpu_progs +=[ 'amd_syncobj', ]
@@ -82,6 +83,15 @@ if libdrm_amdgpu.found()
                 warning('linux/kfd_ioctl.h not found, amd_kfd_dmabuf_unload test not applicable')
         endif
 	amdgpu_deps += libdrm_amdgpu
+
+	# amd_vpe requires additional source file for data
+	test_executables += executable('amd_vpe',
+				       ['amd_vpe.c', 'amd_vpe_cmd.c'],
+				       dependencies : amdgpu_deps,
+				       install_dir : amdgpudir,
+				       install_rpath : amdgpudir_rpathdir,
+				       install : true)
+	test_list += join_paths('amdgpu', 'amd_vpe')
 endif
 
 foreach prog : amdgpu_progs

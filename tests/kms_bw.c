@@ -132,6 +132,19 @@ static void test_init(data_t *data, bool physical)
 			igt_crtc_crc_new(crtc, IGT_PIPE_CRC_SOURCE_AUTO);
 	}
 
+	/*
+	 * Scan ALL connectors to count connected outputs. Do not cap at
+	 * max_pipes: the number of connectors can exceed the number of pipes
+	 * and capping would silently drop connectors at indices >= max_pipes.
+	 */
+	for (i = 0; i < display->n_outputs; i++) {
+		output = &display->outputs[i];
+		if (!igt_output_is_connected(output))
+			continue;
+		if (data->connected_outputs < IGT_MAX_PIPES)
+			data->connected_output[data->connected_outputs++] = output;
+	}
+
 	for (i = 0; i < display->n_outputs && i < max_pipes; i++) {
 		if (!data->crtc[i] && !physical)
 			continue;
@@ -139,10 +152,8 @@ static void test_init(data_t *data, bool physical)
 		output = &display->outputs[i];
 		data->output[i] = output;
 
-		/* Only allow physically connected displays for the tests. */
 		if (!igt_output_is_connected(output))
 			continue;
-		data->connected_output[data->connected_outputs++] = output;
 
 		igt_assert(kmstest_get_connector_default_mode(
 			data->fd, output->config.connector, &data->mode[i]));
@@ -150,7 +161,6 @@ static void test_init(data_t *data, bool physical)
 		data->w[i] = data->mode[i].hdisplay;
 		data->h[i] = data->mode[i].vdisplay;
 	}
-
 
 	igt_require(data->output[0]);
 	igt_display_reset(display);
@@ -230,15 +240,11 @@ static void run_test_linear_tiling(data_t *data, int n_crtcs, const drmModeModeI
 	drmModeModeInfo fb_mode;
 	struct igt_fb buffer[IGT_MAX_PIPES];
 	igt_crc_t zero, captured[IGT_MAX_PIPES];
-	int i = 0, num_pipes = 0;
+	int i = 0;
 	igt_crtc_t *crtc;
 	int ret;
 
-	/* Cannot use igt_display_n_crtcs() due to fused pipes on i915 where they do
-	 * not give the numver of valid crtcs and always return IGT_MAX_PIPES */
-	for_each_crtc(display, crtc) num_pipes++;
-
-	igt_skip_on_f(n_crtcs > num_pipes,
+	igt_skip_on_f(n_crtcs > igt_display_n_crtcs(display),
                       "ASIC does not have %d pipes\n", n_crtcs);
 
 	test_init(data, physical);

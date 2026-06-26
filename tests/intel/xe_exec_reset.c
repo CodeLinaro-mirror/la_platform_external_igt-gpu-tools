@@ -15,6 +15,7 @@
 #include <fcntl.h>
 
 #include "igt.h"
+#include "igt_sysfs.h"
 #include "lib/igt_syncobj.h"
 #include "lib/intel_reg.h"
 #include "xe_drm.h"
@@ -28,6 +29,11 @@
 
 #define SYNC_OBJ_SIGNALED	(0x1 << 0)
 #define LEGACY_MODE_ADDR	0x1a0000
+
+static void ignore_gt_reset_warnings_in_dmesg(void)
+{
+	igt_emit_ignore_dmesg_regex("Wait for CGP_SYNC_DONE response failed");
+}
 
 /**
  * SUBTEST: spin
@@ -153,6 +159,20 @@ static void test_spin(int fd, struct drm_xe_engine_class_instance *eci,
  */
 
 static void
+wait_gt_idle(int gt_id)
+{
+	int fd = drm_open_driver(DRIVER_XE);
+
+	if (xe_sysfs_gt_has_node(fd, gt_id, "gtidle/idle_status"))
+		igt_wait(xe_gt_is_in_c6(fd, gt_id), 1000, 10);
+	else
+		/* GT C6 idle status not available (e.g. VF), fall back to fixed delay */
+		usleep(150000);
+
+	drm_close_driver(fd);
+}
+
+static void
 test_balancer(int fd, int gt, int class, int n_exec_queues, int n_execs,
 	      unsigned int flags)
 {
@@ -272,8 +292,7 @@ test_balancer(int fd, int gt, int class, int n_exec_queues, int n_execs,
 				xe_exec_queue_destroy(fd, exec_queues[i]);
 		}
 		drm_close_driver(fd);
-		/* FIXME: wait for idle */
-		usleep(150000);
+		wait_gt_idle(gt);
 		return;
 	}
 
@@ -331,9 +350,13 @@ test_balancer(int fd, int gt, int class, int n_exec_queues, int n_execs,
  * Description: Test long spinners with many preemptable jobs, use queues again spinners complete on media GT
  *
  * SUBTEST: multi-queue-long-spin-many-queue-switch
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
  * Description: Test long spinners with many jobs with multi-queue switching
  *
  * SUBTEST: multi-queue-long-spin-reuse-many-queue-switch
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
  * Description: Test long spinners with many jobs with multi-queue switching, use queues again once spinners complete
  *
  * SUBTEST: gt-reset
@@ -364,43 +387,67 @@ test_balancer(int fd, int gt, int class, int n_exec_queues, int n_execs,
  * Description: Test compute mode close exec_queues close fd
  *
  * SUBTEST: multi-queue-cat-error
- * Description: Test cat error with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test cat error with Multi-Queue
  *
  * SUBTEST: multi-queue-cat-error-on-secondary
- * Description: Test cat error with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test cat error with Multi-Queue
  *              on a secondary queue
  *
  * SUBTEST: multi-queue-gt-reset
- * Description: Test GT reset with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test GT reset with Multi-Queue
  *
  * SUBTEST: multi-queue-cancel
- * Description: Test engine reset with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test engine reset with Multi-Queue
  *
  * SUBTEST: multi-queue-cancel-on-secondary
- * Description: Test engine reset with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test engine reset with Multi-Queue
  *              on a secondary queue
  *
  * SUBTEST: multi-queue-close-fd
- * Description: Test close fd with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test close fd with Multi-Queue
  *
  * SUBTEST: multi-queue-close-execqueues
- * Description: Test close execqueues with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test close execqueues with Multi-Queue
  *
  * SUBTEST: cm-multi-queue-cat-error
- * Description: Test compute mode cat error with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test compute mode cat error with Multi-Queue
  *
  * SUBTEST: cm-multi-queue-cat-error-on-secondary
- * Description: Test compute mode cat error with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test compute mode cat error with Multi-Queue
  *              on a secondary queue
  *
  * SUBTEST: cm-multi-queue-gt-reset
- * Description: Test compute mode GT reset with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test compute mode GT reset with Multi-Queue
  *
  * SUBTEST: cm-multi-queue-close-fd
- * Description: Test compute mode close fd with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test compute mode close fd with Multi-Queue
  *
  * SUBTEST: cm-multi-queue-close-execqueues
- * Description: Test compute mode close execqueues with multi_queue
+ * Mega feature: Multi-Queue
+ * Sub-category: Multi-Queue tests
+ * Description: Test compute mode close execqueues with Multi-Queue
  */
 
 static void
@@ -537,8 +584,7 @@ test_compute_mode(int fd, struct drm_xe_engine_class_instance *eci,
 				xe_exec_queue_destroy(fd, exec_queues[i]);
 		}
 		drm_close_driver(fd);
-		/* FIXME: wait for idle */
-		usleep(150000);
+		wait_gt_idle(eci->gt_id);
 		return;
 	}
 
@@ -828,6 +874,9 @@ static void threads(int fd, int n_exec_queues, int n_execs, unsigned int flags)
 	int n_engines = 0, i = 0;
 	bool go = false;
 
+	if (flags & COMPRESSION)
+		igt_require(HAS_FLATCCS(intel_get_drm_devid(fd)));
+
 	xe_for_each_engine(fd, hwe) {
 		if (hwe->gt_id && (flags & GT0))
 			continue;
@@ -1084,7 +1133,7 @@ int igt_main()
 			gt_mocs_reset(fd, gt);
 
 	igt_subtest("multi-queue-cat-error") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			xe_legacy_test_mode(fd, hwe, 16, 16,
 					    CAT_ERROR | MULTI_QUEUE,
@@ -1093,7 +1142,7 @@ int igt_main()
 	}
 
 	igt_subtest("multi-queue-cat-error-on-secondary") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			xe_legacy_test_mode(fd, hwe, 16, 16,
 					    CAT_ERROR | MULTI_QUEUE |
@@ -1103,7 +1152,8 @@ int igt_main()
 	}
 
 	igt_subtest("multi-queue-gt-reset") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
+		ignore_gt_reset_warnings_in_dmesg();
 		xe_for_each_multi_queue_engine(fd, hwe)
 			xe_legacy_test_mode(fd, hwe, 16, 16,
 					    GT_RESET | MULTI_QUEUE,
@@ -1112,7 +1162,7 @@ int igt_main()
 	}
 
 	igt_subtest("multi-queue-cancel") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			xe_legacy_test_mode(fd, hwe, 16, 16,
 					    MULTI_QUEUE,
@@ -1121,7 +1171,7 @@ int igt_main()
 	}
 
 	igt_subtest("multi-queue-cancel-on-secondary") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			xe_legacy_test_mode(fd, hwe, 16, 16,
 					    MULTI_QUEUE | SECONDARY_QUEUE,
@@ -1130,7 +1180,7 @@ int igt_main()
 	}
 
 	igt_subtest("multi-queue-close-fd") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			xe_legacy_test_mode(-1, hwe, 16, 256,
 					    CLOSE_FD | MULTI_QUEUE,
@@ -1139,7 +1189,7 @@ int igt_main()
 	}
 
 	igt_subtest("multi-queue-close-execqueues") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			xe_legacy_test_mode(-1, hwe, 16, 256,
 					    CLOSE_EXEC_QUEUES | CLOSE_FD |
@@ -1149,14 +1199,14 @@ int igt_main()
 	}
 
 	igt_subtest("cm-multi-queue-cat-error") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			test_compute_mode(fd, hwe, 16, 16,
 					  CAT_ERROR | MULTI_QUEUE);
 	}
 
 	igt_subtest("cm-multi-queue-cat-error-on-secondary") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			test_compute_mode(fd, hwe, 16, 16,
 					  CAT_ERROR | MULTI_QUEUE |
@@ -1164,36 +1214,40 @@ int igt_main()
 	}
 
 	igt_subtest("cm-multi-queue-gt-reset") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
+		ignore_gt_reset_warnings_in_dmesg();
 		xe_for_each_multi_queue_engine(fd, hwe)
 			test_compute_mode(fd, hwe, 16, 16,
 					  GT_RESET | MULTI_QUEUE);
 	}
 
 	igt_subtest("cm-multi-queue-close-fd") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			test_compute_mode(-1, hwe, 16, 256,
 					  CLOSE_FD | MULTI_QUEUE);
 	}
 
 	igt_subtest("cm-multi-queue-close-execqueues") {
-		igt_require(intel_graphics_ver(intel_get_drm_devid(fd)) >= IP_VER(35, 0));
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe)
 			test_compute_mode(-1, hwe, 16, 256,
 					  CLOSE_EXEC_QUEUES | CLOSE_FD |
 					  MULTI_QUEUE);
 	}
 
-	igt_subtest("multi-queue-long-spin-many-queue-switch")
+	igt_subtest("multi-queue-long-spin-many-queue-switch") {
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe) {
 			xe_legacy_test_mode(fd, hwe, 4, 8,
 					    LONG_SPIN | MULTI_QUEUE,
 					    LEGACY_MODE_ADDR, false);
 			break;
 		}
+	}
 
-	igt_subtest("multi-queue-long-spin-reuse-many-queue-switch")
+	igt_subtest("multi-queue-long-spin-reuse-many-queue-switch") {
+		igt_require(xe_has_multi_queue_engine(fd));
 		xe_for_each_multi_queue_engine(fd, hwe) {
 			xe_legacy_test_mode(fd, hwe, 4, 8,
 					    LONG_SPIN | MULTI_QUEUE |
@@ -1201,6 +1255,7 @@ int igt_main()
 					    LEGACY_MODE_ADDR, false);
 			break;
 		}
+	}
 
 	igt_fixture()
 		drm_close_driver(fd);

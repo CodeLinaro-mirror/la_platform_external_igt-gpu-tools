@@ -2764,10 +2764,9 @@ static void igt_output_reset(igt_output_t *output)
 
 	if (igt_output_has_prop(output, IGT_CONNECTOR_WRITEBACK_FB_ID))
 		igt_output_set_prop_value(output, IGT_CONNECTOR_WRITEBACK_FB_ID, 0);
-	if (igt_output_has_prop(output, IGT_CONNECTOR_WRITEBACK_OUT_FENCE_PTR)) {
+	if (igt_output_has_prop(output, IGT_CONNECTOR_WRITEBACK_OUT_FENCE_PTR))
 		igt_output_clear_prop_changed(output, IGT_CONNECTOR_WRITEBACK_OUT_FENCE_PTR);
-		output->writeback_out_fence_fd = -1;
-	}
+	output->writeback_out_fence_fd = -1;
 	if (igt_output_has_prop(output, IGT_CONNECTOR_DITHERING_MODE))
 		igt_output_set_prop_enum(output, IGT_CONNECTOR_DITHERING_MODE,
 					 "off");
@@ -6190,35 +6189,59 @@ static int igt_count_plane_format_mod(const struct drm_format_modifier_blob *blo
 	return count;
 }
 
+static void format_mods_alloc(struct igt_format_mods *format_mods, int count)
+{
+	format_mods->count = count;
+
+	if (count == 0)
+		return;
+
+	format_mods->formats = calloc(count, sizeof(format_mods->formats[0]));
+	igt_assert(format_mods->formats);
+
+	format_mods->modifiers = calloc(count, sizeof(format_mods->modifiers[0]));
+	igt_assert(format_mods->modifiers);
+}
+
 static void igt_parse_format_mod_blob(const struct drm_format_modifier_blob *blob_data,
-				      uint32_t **formats, uint64_t **modifiers, int *count)
+				      struct igt_format_mods *format_mods)
 {
 	const struct drm_format_modifier *m = modifiers_ptr(blob_data);
 	const uint32_t *f = formats_ptr(blob_data);
 	int idx = 0;
 
-	*count = igt_count_plane_format_mod(blob_data);
-	if (*count == 0)
-		return;
-
-	*formats = calloc(*count, sizeof((*formats)[0]));
-	igt_assert(*formats);
-	*modifiers = calloc(*count, sizeof((*modifiers)[0]));
-	igt_assert(*modifiers);
+	format_mods_alloc(format_mods, igt_count_plane_format_mod(blob_data));
 
 	for (int i = 0; i < blob_data->count_modifiers; i++) {
 		for (int j = 0; j < 64; j++) {
 			if (!(m[i].formats & (1ULL << j)))
 				continue;
 
-			(*formats)[idx] = f[m[i].offset + j];
-			(*modifiers)[idx] = m[i].modifier;
+			format_mods->formats[idx] = f[m[i].offset + j];
+			format_mods->modifiers[idx] = m[i].modifier;
 			idx++;
-			igt_assert_lte(idx, *count);
+			igt_assert_lte(idx, format_mods->count);
 		}
 	}
 
-	igt_assert_eq(idx, *count);
+	igt_assert_eq(idx, format_mods->count);
+}
+
+static void fill_plane_default_format_mods(igt_plane_t *plane,
+					   struct igt_format_mods *format_mods)
+{
+	drmModePlanePtr p = plane->drm_plane;
+
+	format_mods_alloc(format_mods, p->count_formats);
+
+	/*
+	 * We don't know which modifiers are
+	 * supported, so we'll assume linear only.
+	 */
+	for (int i = 0; i < plane->format_mods.count; i++) {
+		format_mods->formats[i] = p->formats[i];
+		format_mods->modifiers[i] = DRM_FORMAT_MOD_LINEAR;
+	}
 }
 
 static void igt_fill_plane_format_mod(igt_display_t *display, igt_plane_t *plane)
@@ -6226,27 +6249,15 @@ static void igt_fill_plane_format_mod(igt_display_t *display, igt_plane_t *plane
 	const struct drm_format_modifier_blob *blob_data;
 	drmModePropertyBlobPtr blob;
 	uint64_t blob_id;
-	int count = 0;
 
 	if (!igt_plane_has_prop(plane, IGT_PLANE_IN_FORMATS)) {
-		drmModePlanePtr p = plane->drm_plane;
+		/* IN_FORMATS_ASYNC should never be present without IN_FORMATS */
+		igt_assert(!igt_plane_has_prop(plane, IGT_PLANE_IN_FORMATS_ASYNC));
 
-		count = p->count_formats;
+		fill_plane_default_format_mods(plane, &plane->format_mods);
 
-		plane->format_mod_count = count;
-		plane->formats = calloc(count, sizeof(plane->formats[0]));
-		igt_assert(plane->formats);
-		plane->modifiers = calloc(count, sizeof(plane->modifiers[0]));
-		igt_assert(plane->modifiers);
-
-		/*
-		 * We don't know which modifiers are
-		 * supported, so we'll assume linear only.
-		 */
-		for (int i = 0; i < count; i++) {
-			plane->formats[i] = p->formats[i];
-			plane->modifiers[i] = DRM_FORMAT_MOD_LINEAR;
-		}
+		if (igt_has_drm_cap(display->drm_fd, DRM_CAP_ASYNC_PAGE_FLIP))
+			fill_plane_default_format_mods(plane, &plane->format_mods_async);
 
 		return;
 	}
@@ -6257,7 +6268,16 @@ static void igt_fill_plane_format_mod(igt_display_t *display, igt_plane_t *plane
 		return;
 
 	blob_data = (const struct drm_format_modifier_blob *)blob->data;
-	igt_parse_format_mod_blob(blob_data, &plane->formats, &plane->modifiers, &plane->format_mod_count);
+	igt_parse_format_mod_blob(blob_data, &plane->format_mods);
+
+	if (!igt_plane_has_prop(plane, IGT_PLANE_IN_FORMATS_ASYNC) &&
+	    igt_has_drm_cap(display->drm_fd, DRM_CAP_ASYNC_PAGE_FLIP)) {
+		igt_warn("Driver has IN_FORMATS but no IN_FORMATS_ASYNC while supporting async flips\n");
+
+		/* assume everything supports async flips */
+		igt_parse_format_mod_blob(blob_data, &plane->format_mods_async);
+	}
+
 	drmModeFreePropertyBlob(blob);
 
 	if (igt_plane_has_prop(plane, IGT_PLANE_IN_FORMATS_ASYNC)) {
@@ -6267,9 +6287,75 @@ static void igt_fill_plane_format_mod(igt_display_t *display, igt_plane_t *plane
 			return;
 
 		blob_data = (const struct drm_format_modifier_blob *)blob->data;
-		igt_parse_format_mod_blob(blob_data, &plane->async_formats, &plane->async_modifiers, &plane->async_format_mod_count);
+		igt_parse_format_mod_blob(blob_data, &plane->format_mods_async);
 		drmModeFreePropertyBlob(blob);
 	}
+}
+
+/**
+ * igt_format_mods_has_format_and_modifier:
+ * @format_mods: a pointer to an #igt_format_mods structure
+ * @format: Pixel format
+ * @modifier: Modifier
+ *
+ * Returns: True if @format_mods includes the given @format/@modifier tuple, else false
+ */
+bool igt_format_mods_has_format_and_modifier(const struct igt_format_mods *format_mods,
+					     uint32_t format, uint64_t modifier)
+{
+	uint64_t _modifier;
+	uint32_t _format;
+
+	for_each_format_and_modifier(format_mods, _format, _modifier) {
+		if (_format == format && _modifier == modifier)
+			return true;
+	}
+
+	return false;
+}
+
+/**
+ * igt_format_mods_has_format:
+ * @format_mods: a pointer to an #igt_format_mods structure
+ * @format: Pixel format
+ *
+ * Returns: True if @format_mods includes the given @format, else false
+ */
+bool igt_format_mods_has_format(const struct igt_format_mods *format_mods,
+				uint32_t format)
+{
+	uint64_t _modifier;
+	uint32_t _format;
+
+	for_each_format_and_modifier(format_mods, _format, _modifier) {
+		if (_format == format)
+			return true;
+		(void)_modifier;
+	}
+
+	return false;
+}
+
+/**
+ * igt_format_mods_has_modifier:
+ * @format_mods: a pointer to an #igt_format_mods structure
+ * @modifier: Modifier
+ *
+ * Returns: True if @format_mods includes the given @modifier, else false
+ */
+bool igt_format_mods_has_modifier(const struct igt_format_mods *format_mods,
+				  uint64_t modifier)
+{
+	uint64_t _modifier;
+	uint32_t _format;
+
+	for_each_format_and_modifier(format_mods, _format, _modifier) {
+		if (_modifier == modifier)
+			return true;
+		(void)_format;
+	}
+
+	return false;
 }
 
 /**
@@ -6283,19 +6369,40 @@ static void igt_fill_plane_format_mod(igt_display_t *display, igt_plane_t *plane
 bool igt_plane_has_format_mod(igt_plane_t *plane, uint32_t format,
 			      uint64_t modifier)
 {
-	int i;
-
-	for (i = 0; i < plane->format_mod_count; i++) {
-		if (plane->formats[i] == format &&
-		    plane->modifiers[i] == modifier)
-			return true;
-
-	}
-
-	return false;
+	return igt_format_mods_has_format_and_modifier(&plane->format_mods,
+						       format, modifier);
 }
 
-static int igt_count_display_format_mod(igt_display_t *display)
+static void
+format_mods_append(struct igt_format_mods *format_mods,
+		   uint32_t format, uint64_t modifier)
+{
+	int i;
+
+	if (igt_format_mods_has_format_and_modifier(format_mods,
+						    format, modifier))
+		return;
+
+	i = format_mods->count;
+
+	format_mods->formats[i] = format;
+	format_mods->modifiers[i] = modifier;
+
+	format_mods->count++;
+}
+
+static void
+format_mods_union(struct igt_format_mods *format_mods_dst,
+		  const struct igt_format_mods *format_mods_src)
+{
+	for (int i = 0; i < format_mods_src->count; i++)
+		format_mods_append(format_mods_dst,
+				   format_mods_src->formats[i],
+				   format_mods_src->modifiers[i]);
+}
+
+static int display_format_mods_count(igt_display_t *display,
+				     const struct igt_format_mods *(*plane_format_mods)(igt_plane_t *plane))
 {
 	igt_crtc_t *crtc;
 	int count = 0;
@@ -6303,59 +6410,64 @@ static int igt_count_display_format_mod(igt_display_t *display)
 	for_each_crtc(display, crtc) {
 		igt_plane_t *plane;
 
-		for_each_plane_on_crtc(crtc,
-				       plane) {
-			count += plane->format_mod_count;
-		}
+		for_each_plane_on_crtc(crtc, plane)
+			count += plane_format_mods(plane)->count;
 	}
 
 	return count;
 }
 
-static void
-igt_add_display_format_mod(igt_display_t *display, uint32_t format,
-			   uint64_t modifier)
+static void display_format_mods_union(igt_display_t *display,
+				      struct igt_format_mods *format_mods,
+				      const struct igt_format_mods *(*plane_format_mods)(igt_plane_t *plane))
 {
-	int i;
-
-	for (i = 0; i < display->format_mod_count; i++) {
-		if (display->formats[i] == format &&
-		    display->modifiers[i] == modifier)
-			return;
-
-	}
-
-	display->formats[i] = format;
-	display->modifiers[i] = modifier;
-	display->format_mod_count++;
-}
-
-static void igt_fill_display_format_mod(igt_display_t *display)
-{
-	int count = igt_count_display_format_mod(display);
 	igt_crtc_t *crtc;
-
-	if (!count)
-		return;
-
-	display->formats = calloc(count, sizeof(display->formats[0]));
-	igt_assert(display->formats);
-	display->modifiers = calloc(count, sizeof(display->modifiers[0]));
-	igt_assert(display->modifiers);
 
 	for_each_crtc(display, crtc) {
 		igt_plane_t *plane;
 
-		for_each_plane_on_crtc(crtc,
-				       plane) {
-			for (int i = 0; i < plane->format_mod_count; i++) {
-				igt_add_display_format_mod(display,
-							   plane->formats[i],
-							   plane->modifiers[i]);
-				igt_assert_lte(display->format_mod_count, count);
-			}
-		}
+		for_each_plane_on_crtc(crtc, plane)
+			format_mods_union(format_mods, plane_format_mods(plane));
 	}
+}
+
+static void display_format_mods_fill(igt_display_t *display,
+				     struct igt_format_mods *format_mods,
+				     const struct igt_format_mods *(*plane_format_mods)(igt_plane_t *plane))
+{
+	int count = display_format_mods_count(display, plane_format_mods);
+
+	if (!count)
+		return;
+
+	format_mods_alloc(format_mods, count);
+
+	/*
+	 * Initial count was an upper bound and may include
+	 * duplicates. The final count, without duplicates,
+	 * is determined while filling the arrays.
+	 */
+	format_mods->count = 0;
+
+	display_format_mods_union(display, format_mods, plane_format_mods);
+
+	igt_assert_lte(format_mods->count, count);
+}
+
+static const struct igt_format_mods *plane_format_mods(igt_plane_t *plane)
+{
+	return &plane->format_mods;
+}
+
+static const struct igt_format_mods *plane_format_mods_async(igt_plane_t *plane)
+{
+	return &plane->format_mods_async;
+}
+
+static void igt_fill_display_format_mod(igt_display_t *display)
+{
+	display_format_mods_fill(display, &display->format_mods, plane_format_mods);
+	display_format_mods_fill(display, &display->format_mods_async, plane_format_mods_async);
 }
 
 /**
@@ -6369,16 +6481,8 @@ static void igt_fill_display_format_mod(igt_display_t *display)
 bool igt_display_has_format_mod(igt_display_t *display, uint32_t format,
 				uint64_t modifier)
 {
-	int i;
-
-	for (i = 0; i < display->format_mod_count; i++) {
-		if (display->formats[i] == format &&
-		    display->modifiers[i] == modifier)
-			return true;
-
-	}
-
-	return false;
+	return igt_format_mods_has_format_and_modifier(&display->format_mods,
+						       format, modifier);
 }
 
 /**
@@ -6665,32 +6769,46 @@ bool igt_is_aux_less_alpm_enabled(int drmfd, char *connector_name)
 
 /**
  * igt_get_output_max_bpc:
- * @drmfd: A drm file descriptor
- * @connector_name: Name of the libdrm connector we're going to use
+ * @output: Output to query.
+ * @maximum: Pointer to store the maximum supported bpc value.
  *
- * Returns: The maximum bpc from the connector debugfs.
+ * Read and parse the connector's debugfs output_bpc entry to obtain the
+ * maximum supported bits-per-component value.
+ *
+ * Returns: true on success, false on failure.
  */
-unsigned int igt_get_output_max_bpc(igt_output_t *output)
+bool igt_get_output_max_bpc(igt_output_t *output, unsigned int *maximum)
 {
 	igt_display_t *display = output->display;
 	int drmfd = display->drm_fd;
 	char buf[24];
 	char *start_loc;
 	int fd, res;
-	unsigned int maximum;
+
+	if (!maximum)
+		return false;
+
+	*maximum = 0;
 
 	fd = igt_debugfs_connector_dir(drmfd, output->name, O_RDONLY);
-	igt_assert(fd >= 0);
+	if (fd < 0)
+		return false;
 
 	res = igt_debugfs_simple_read(fd, "output_bpc", buf, sizeof(buf));
-	igt_require(res > 0);
-
 	close(fd);
+	if (res <= 0)
+		return false;
 
-	igt_assert(start_loc = strstr(buf, "Maximum: "));
-	igt_assert_eq(sscanf(start_loc, "Maximum: %u", &maximum), 1);
+	buf[res < sizeof(buf) ? res : sizeof(buf) - 1] = '\0';
 
-	return maximum;
+	start_loc = strstr(buf, "Maximum: ");
+	if (!start_loc)
+		return false;
+
+	if (sscanf(start_loc, "Maximum: %u", maximum) != 1)
+		return false;
+
+	return true;
 }
 
 /**
@@ -6734,8 +6852,11 @@ unsigned int igt_get_crtc_current_bpc(igt_crtc_t *crtc)
 static unsigned int get_current_bpc(igt_crtc_t *crtc, igt_output_t *output,
 				    unsigned int bpc)
 {
-	unsigned int maximum = igt_get_output_max_bpc(output);
+	unsigned int maximum;
 	unsigned int current = igt_get_crtc_current_bpc(crtc);
+
+	igt_require_f(igt_get_output_max_bpc(output, &maximum),
+		      "Failed to read max bpc for %s\n", igt_output_name(output));
 
 	igt_require_f(maximum >= bpc,
 		      "Monitor doesn't support %u bpc, max is %u\n", bpc,
@@ -6921,12 +7042,15 @@ int igt_get_current_cdclk(int fd)
 }
 
 /**
- * get_max_hdisplay:
+ * intel_get_max_pipe_hdisplay:
  * @drm_fd: drm file descriptor
+ *
+ * Get the maximum hdisplay (width) supported by a single pipe on the
+ * platform. This is a public function for querying platform capabilities.
  *
  * Returns: The maximum hdisplay supported per pipe.
  */
-static int get_max_pipe_hdisplay(int drm_fd)
+int intel_get_max_pipe_hdisplay(int drm_fd)
 {
 	int dev_id = intel_get_drm_devid(drm_fd);
 
@@ -6947,7 +7071,7 @@ static int get_max_pipe_hdisplay(int drm_fd)
  */
 bool igt_bigjoiner_possible(int drm_fd, drmModeModeInfo *mode, int max_dotclock)
 {
-	return (mode->hdisplay > get_max_pipe_hdisplay(drm_fd) ||
+	return (mode->hdisplay > intel_get_max_pipe_hdisplay(drm_fd) ||
 		mode->clock > max_dotclock);
 }
 
@@ -6980,22 +7104,22 @@ bool bigjoiner_mode_found(int drm_fd, drmModeConnector *connector,
 }
 
 /**
- * max_non_joiner_mode_found:
+ * intel_boundary_non_joiner_mode_found:
  * @drm_fd: drm file descriptor
  * @connector: libdrm connector
  * @max_dot_clock: max dot clock frequency
  * @mode: libdrm mode to be filled
  *
- * Finds the highest possible display mode that does
- * not require a big joiner.
+ * Check if connector supports a mode at the platform's maximum single-pipe
+ * hdisplay boundary.
  *
- * Returns: True if a valid non-joiner mode is found,
+ * Returns: True if a valid non-joiner mode at the boundary is found,
  * false otherwise.
  */
-bool max_non_joiner_mode_found(int drm_fd, drmModeConnector *connector,
-			   int max_dotclock, drmModeModeInfo *mode)
+bool intel_boundary_non_joiner_mode_found(int drm_fd, drmModeConnector *connector,
+					  int max_dotclock, drmModeModeInfo *mode)
 {
-	int max_hdisplay = get_max_pipe_hdisplay(drm_fd);
+	int max_hdisplay = intel_get_max_pipe_hdisplay(drm_fd);
 
 	for (int i = 0; i < connector->count_modes; i++) {
 		drmModeModeInfo *current_mode = &connector->modes[i];
@@ -7056,7 +7180,7 @@ bool igt_is_joiner_enabled_for_pipe(int drmfd, enum pipe pipe)
  */
 bool igt_ultrajoiner_possible(int drm_fd, drmModeModeInfo *mode, int max_dotclock)
 {
-	return (mode->hdisplay > 2 * get_max_pipe_hdisplay(drm_fd) ||
+	return (mode->hdisplay > 2 * intel_get_max_pipe_hdisplay(drm_fd) ||
 		mode->clock > 2 * max_dotclock);
 }
 
@@ -7237,9 +7361,10 @@ bool igt_check_force_joiner_status(int drmfd, char *connector_name)
  */
 bool igt_check_bigjoiner_support(igt_display_t *display)
 {
-	uint8_t i, total_pipes = 0, pipes_in_use = 0;
+	uint8_t i, pipes_in_use = 0;
 	igt_crtc_t *crtc;
 	igt_output_t *output;
+	enum pipe last_pipe = PIPE_NONE;
 	struct {
 		enum pipe idx;
 		drmModeModeInfo *mode;
@@ -7248,9 +7373,11 @@ bool igt_check_bigjoiner_support(igt_display_t *display)
 	} pipes[IGT_MAX_PIPES];
 	int max_dotclock;
 
-	/* Get total enabled pipes. */
-	for_each_crtc(display, crtc)
-		total_pipes++;
+	/* Get last pipe */
+	for_each_crtc(display, crtc) {
+		if (crtc->pipe > last_pipe)
+			last_pipe = crtc->pipe;
+	}
 
 	/*
 	 * Get list of CRTCs in use those were set by igt_output_set_crtc()
@@ -7294,7 +7421,7 @@ bool igt_check_bigjoiner_support(igt_display_t *display)
 				 max_dotclock, pipes[i].force_joiner ? "Yes" : "No");
 			kmstest_dump_mode(pipes[i].mode);
 
-			if (pipes[i].idx >= (total_pipes - 1)) {
+			if (pipes[i].idx >= last_pipe) {
 				igt_info("pipe-%s: Last pipe couldn't be used as a Bigjoiner Primary.\n",
 					 kmstest_pipe_name(pipes[i].idx));
 				return false;
@@ -7812,16 +7939,11 @@ igt_crtc_t *igt_next_crtc(igt_display_t *display, igt_crtc_t *crtc)
  */
 igt_crtc_t *igt_random_crtc(igt_display_t *display)
 {
-	igt_crtc_t *crtcs[IGT_MAX_PIPES];
-	igt_crtc_t *crtc;
-	int n = 0;
-
-	for_each_crtc(display, crtc)
-		crtcs[n++] = crtc;
+	int n = igt_display_n_crtcs(display);
 
 	igt_skip_on_f(!n, "No CRTCs on device\n");
 
-	return crtcs[rand() % n];
+	return igt_crtc_for_crtc_index(display, rand() % n);
 }
 
 static drmModeConnectorPtr igt_wait_for_connector(int drm_fd, unsigned int connector_id,

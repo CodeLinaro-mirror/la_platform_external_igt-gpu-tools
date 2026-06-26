@@ -679,7 +679,7 @@ cc_test {
 cc_test {
     name: "prime_udl",
     defaults: ["igt-gpu-tools-test-defaults"],
-    srcs: ["tests/prime_udl.c"],
+    srcs: ["tests/intel/prime_udl.c"],
 }
 
 cc_test {

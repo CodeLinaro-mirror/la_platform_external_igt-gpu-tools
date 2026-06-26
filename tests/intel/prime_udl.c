@@ -13,6 +13,23 @@
 
 #include "i915/gem_create.h"
 
+/**
+ * TEST: prime udl
+ * Category: Display
+ * Description: Basic set of prime tests between Intel and DisplayLink.
+ * Driver requirement: i915
+ * Mega feature: General Display Features
+ * Sub-category: Memory management tests
+ * Functionality: prime import/export
+ * Test category: GEM_Legacy
+ * Feature: prime
+ *
+ * SUBTEST: share-import
+ *
+ * SUBTEST: share-import-addfb
+ *
+ */
+
 IGT_TEST_DESCRIPTION("Basic set of prime tests between Intel and DisplayLink");
 
 int intel_fd = -1, udl_fd = -1;
@@ -27,13 +44,13 @@ static int find_and_open_devices(void)
 	FILE *fl;
 	char vendor_id[8];
 	int venid;
-	for (i = 0; i < 9; i++) {
+	for (i = 0; i < 9 && intel_fd == -1 && udl_fd == -1; i++) {
 		sprintf(path, "/sys/class/drm/card%d/device/vendor", i);
 		if (stat(path, &buf)) {
 			/* look for usb dev */
 			sprintf(path, "/sys/class/drm/card%d/device/idVendor", i);
 			if (stat(path, &buf))
-				break;
+				continue;
 		}
 
 		fl = fopen(path, "r");
@@ -45,13 +62,18 @@ static int find_and_open_devices(void)
 
 		venid = strtoul(vendor_id, NULL, 16);
 		sprintf(path, "/dev/dri/card%d", i);
-		if (venid == 0x8086) {
+		if (venid == 0x8086 && intel_fd == -1) {
 			intel_fd = open(path, O_RDWR);
-			if (!intel_fd)
+			if (intel_fd == -1)
 				return -1;
-		} else if (venid == 0x17e9) {
+
+			if (!is_i915_device(intel_fd)) {
+				close(intel_fd);
+				intel_fd = -1;
+			}
+		} else if (venid == 0x17e9 && udl_fd == -1) {
 			udl_fd = open(path, O_RDWR);
-			if (!udl_fd)
+			if (udl_fd == -1)
 				return -1;
 		}
 	}
@@ -121,18 +143,23 @@ static void test2(void)
 	gem_close(intel_fd, intel_handle);
 }
 
-int igt_simple_main()
+int igt_main()
 {
-	igt_assert(find_and_open_devices() >= 0);
-
-	igt_skip_on(udl_fd == -1);
-	igt_skip_on(intel_fd == -1);
+	igt_fixture() {
+		igt_assert(find_and_open_devices() >= 0);
+		igt_skip_on(udl_fd == -1);
+		igt_skip_on(intel_fd == -1);
+	}
 
 	/* create an object on the i915 */
-	test1();
+	igt_subtest("share-import")
+		test1();
 
-	test2();
+	igt_subtest("share-import-addfb")
+		test2();
 
-	close(intel_fd);
-	close(udl_fd);
+	igt_fixture() {
+		close(intel_fd);
+		close(udl_fd);
+	}
 }

@@ -664,11 +664,11 @@ static void test_invalid(data_t *data)
 
 	flags = DRM_MODE_PAGE_FLIP_ASYNC | DRM_MODE_PAGE_FLIP_EVENT;
 
-	mod1 = data->plane->async_modifiers[0];
-	mod2 = data->plane->async_modifiers[data->plane->async_format_mod_count - 1];
+	mod1 = data->plane->format_mods_async.modifiers[0];
+	mod2 = data->plane->format_mods_async.modifiers[data->plane->format_mods_async.count - 1];
 
 	/* Need at least 2 different modifiers to test invalid case */
-	igt_require_f(data->plane->async_format_mod_count >= 2 && mod1 != mod2,
+	igt_require_f(data->plane->format_mods_async.count >= 2 && mod1 != mod2,
 		      "Need at least 2 different async modifiers for invalid test\n");
 
 	igt_info("using modifier1 %s and modifier2 %s\n",
@@ -869,23 +869,6 @@ static void test_crc(data_t *data)
 	igt_assert_lt(data->frame_count * 2, data->flip_count);
 }
 
-static void require_linear_modifier(data_t *data)
-{
-	if(!igt_plane_has_prop(data->plane, IGT_PLANE_IN_FORMATS_ASYNC)) {
-		data->modifier = DRM_FORMAT_MOD_LINEAR;
-		return;
-	}
-
-	for (int i = 0; i < data->plane->async_format_mod_count; i++) {
-		if (data->plane->async_modifiers[i] == DRM_FORMAT_MOD_LINEAR) {
-			data->modifier = DRM_FORMAT_MOD_LINEAR;
-			return;
-		}
-	}
-
-	igt_skip("Linear modifier not supported for async flips on this platform\n");
-}
-
 static void run_test(data_t *data, void (*test)(data_t *))
 {
 	igt_crtc_t *crtc;
@@ -906,9 +889,12 @@ static void run_test(data_t *data, void (*test)(data_t *))
 		test_init(data);
 
 		if (data->linear_modifier)
-			require_linear_modifier(data);
+			data->modifier = DRM_FORMAT_MOD_LINEAR;
 		else
 			data->modifier = default_modifier(data);
+
+		igt_require(igt_format_mods_has_modifier(&data->plane->format_mods_async,
+							 data->modifier));
 
 		igt_dynamic_f("pipe-%s-%s", igt_crtc_name(crtc),
 			      data->output->name) {
@@ -963,18 +949,16 @@ static void run_test_with_async_format_modifiers(data_t *data, void (*test)(data
 	igt_vec_init(&tested_formats, sizeof(struct format_mod));
 
 	for_each_crtc_with_valid_output(&data->display, crtc, data->output) {
+		struct format_mod f = {};
+
 		data->crtc = crtc;
 		test_init(data);
 
-		igt_assert_f(data->plane->async_format_mod_count > 0,
+		igt_assert_f(data->plane->format_mods_async.count > 0,
 			     "No async format/modifier supported\n");
 
-		for (int i = 0; i < data->plane->async_format_mod_count; i++) {
-			struct format_mod f = {
-				.format = data->plane->async_formats[i],
-				.modifier = data->plane->async_modifiers[i],
-			};
-
+		for_each_format_and_modifier(&data->plane->format_mods_async,
+					     f.format, f.modifier) {
 			if (skip_async_format_mod(data, f.format, f.modifier, &tested_formats)) {
 				igt_debug("Skipping format " IGT_FORMAT_FMT " / modifier "
 					   IGT_MODIFIER_FMT " on %s.%u\n",
@@ -1017,18 +1001,16 @@ static void run_test_with_modifiers(data_t *data, void (*test)(data_t *))
 		require_atomic_async_cap(data);
 
 	for_each_crtc_with_valid_output(&data->display, crtc, data->output) {
+		uint64_t modifier;
+
 		data->crtc = crtc;
 		test_init(data);
 
-		igt_require_f(data->plane->async_format_mod_count > 0,
+		igt_require_f(data->plane->format_mods_async.count > 0,
 			     "No async format/modifier supported\n");
 
-		for (int i = 0; i < data->plane->async_format_mod_count; i++) {
-			uint64_t modifier = data->plane->async_modifiers[i];
-
-			if (data->plane->formats[i] != DRM_FORMAT_XRGB8888)
-				continue;
-
+		for_each_modifier_with_format(&data->plane->format_mods_async,
+					      DRM_FORMAT_XRGB8888, modifier) {
 			if (modifier == DRM_FORMAT_MOD_LINEAR)
 				continue;
 

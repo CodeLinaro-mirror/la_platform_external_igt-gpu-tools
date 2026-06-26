@@ -107,6 +107,7 @@ lib_sources = [
 	'igt_store.c',
 	'igt_kmod.c',
 	'igt_ktap.c',
+	'igt_asahi.c',
 	'igt_panfrost.c',
 	'igt_panthor.c',
 	'igt_v3d.c',
@@ -257,12 +258,6 @@ if build_xe_eudebug
 	lib_sources += 'xe/xe_eudebug.c'
 endif
 
-if libprocps.found()
-	lib_deps += libprocps
-else
-	lib_deps += libproc2
-endif
-
 if get_option('srcdir') != ''
     srcdir = join_paths(get_option('srcdir'), 'tests')
 else
@@ -321,6 +316,9 @@ foreach f: lib_sources
 endforeach
 
 lib_intermediates += static_library('iga64_gpu_codes', iga64_codes_targets)
+
+run_target('rebuild_iga64',
+    command : [ 'bash', '-c', 'ninja -t clean lib/libiga64_asms.a && FORCE_IGA64_REBUILD=1 ninja lib/libiga64_gpu_codes.a' ])
 
 lib_igt_build = shared_library('igt',
     ['dummy.c'],
