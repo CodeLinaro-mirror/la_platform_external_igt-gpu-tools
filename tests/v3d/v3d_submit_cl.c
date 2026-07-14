@@ -218,7 +218,7 @@ int igt_main()
 		job->submit->flags = DRM_V3D_SUBMIT_CL_FLUSH_CACHE;
 
 		if (!igt_v3d_get_param(fd, DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH)) {
-			do_ioctl_err(fd, DRM_IOCTL_V3D_SUBMIT_CL, &job->submit, EINVAL);
+			do_ioctl_err(fd, DRM_IOCTL_V3D_SUBMIT_CL, job->submit, EINVAL);
 		} else {
 			job->submit->out_sync = syncobj_create(fd, DRM_SYNCOBJ_CREATE_SIGNALED);
 
@@ -230,20 +230,20 @@ int igt_main()
 		igt_v3d_free_cl_job(fd, job);
 	}
 
-	igt_describe("Test a valid submission with a multisync without syncobjs.");
-	igt_subtest("valid-multisync-submission") {
+	igt_describe("Test an invalid submission with a multisync without syncobjs.");
+	igt_subtest("empty-multisync-submission") {
 		struct drm_v3d_multi_sync ms = { };
 		struct v3d_cl_job *job = igt_v3d_noop_job(fd);
 
 		job->submit->flags = DRM_V3D_SUBMIT_EXTENSION;
 
 		if (!igt_v3d_get_param(fd, DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT)) {
-			do_ioctl_err(fd, DRM_IOCTL_V3D_SUBMIT_CL, &job->submit, EINVAL);
+			do_ioctl_err(fd, DRM_IOCTL_V3D_SUBMIT_CL, job->submit, EINVAL);
 		} else {
 			igt_v3d_set_multisync(&ms, V3D_RENDER);
 			job->submit->extensions = to_user_pointer(&ms);
 
-			do_ioctl(fd, DRM_IOCTL_V3D_SUBMIT_CL, job->submit);
+			do_ioctl_err(fd, DRM_IOCTL_V3D_SUBMIT_CL, job->submit, EINVAL);
 		}
 
 		igt_v3d_free_cl_job(fd, job);
