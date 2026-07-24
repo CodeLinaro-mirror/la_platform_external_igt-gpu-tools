@@ -47,6 +47,7 @@ cc_defaults {
         "-Wno-unused-variable",
         "-Wno-unreachable-code-loop-increment",
         "-Wno-macro-redefined",
+        "-Wno-duplicate-decl-specifier",
         "-D_GNU_SOURCE",
     ],
     arch: {
@@ -100,6 +101,400 @@ cc_defaults {
         "lib/vendor",
         "tests",
     ],
+    generated_headers: [
+        "gen90_pack_h",
+        "gen110_pack_h",
+        "gen120_pack_h",
+        "gen125_pack_h",
+        "xe2_pack_h",
+        "xe3_pack_h",
+        "xe3p_pack_h",
+        "gen90_decode_h",
+        "gen110_decode_h",
+        "gen120_decode_h",
+        "gen125_decode_h",
+        "xe2_decode_h",
+        "xe3_decode_h",
+        "xe3p_decode_h",
+    ],
+}
+
+genrule {
+    name: "gen90_pack_h",
+    tool_files: [
+        "lib/intel/genxml/gen_pack_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_pack_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/gen90.xml) > $(out)",
+    out: ["gen90_pack.h"],
+}
+
+genrule {
+    name: "gen110_pack_h",
+    tool_files: [
+        "lib/intel/genxml/gen_pack_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_pack_header.py) --engines=render,blitter,compute --baseline $(location lib/intel/genxml/gen90.xml) $(location lib/intel/genxml/gen110.xml) > $(out)",
+    out: ["gen110_pack.h"],
+}
+
+genrule {
+    name: "gen120_pack_h",
+    tool_files: [
+        "lib/intel/genxml/gen_pack_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_pack_header.py) --engines=render,blitter,compute --baseline $(location lib/intel/genxml/gen90.xml) --baseline $(location lib/intel/genxml/gen110.xml) $(location lib/intel/genxml/gen120.xml) > $(out)",
+    out: ["gen120_pack.h"],
+}
+
+genrule {
+    name: "gen125_pack_h",
+    tool_files: [
+        "lib/intel/genxml/gen_pack_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_pack_header.py) --engines=render,blitter,compute --baseline $(location lib/intel/genxml/gen90.xml) --baseline $(location lib/intel/genxml/gen110.xml) --baseline $(location lib/intel/genxml/gen120.xml) $(location lib/intel/genxml/gen125.xml) > $(out)",
+    out: ["gen125_pack.h"],
+}
+
+genrule {
+    name: "xe2_pack_h",
+    tool_files: [
+        "lib/intel/genxml/gen_pack_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_pack_header.py) --engines=render,blitter,compute --baseline $(location lib/intel/genxml/gen90.xml) --baseline $(location lib/intel/genxml/gen110.xml) --baseline $(location lib/intel/genxml/gen120.xml) --baseline $(location lib/intel/genxml/gen125.xml) $(location lib/intel/genxml/xe2.xml) > $(out)",
+    out: ["xe2_pack.h"],
+}
+
+genrule {
+    name: "xe3_pack_h",
+    tool_files: [
+        "lib/intel/genxml/gen_pack_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_pack_header.py) --engines=render,blitter,compute --baseline $(location lib/intel/genxml/gen90.xml) --baseline $(location lib/intel/genxml/gen110.xml) --baseline $(location lib/intel/genxml/gen120.xml) --baseline $(location lib/intel/genxml/gen125.xml) --baseline $(location lib/intel/genxml/xe2.xml) $(location lib/intel/genxml/xe3.xml) > $(out)",
+    out: ["xe3_pack.h"],
+}
+
+genrule {
+    name: "xe3p_pack_h",
+    tool_files: [
+        "lib/intel/genxml/gen_pack_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_pack_header.py) --engines=render,blitter,compute --baseline $(location lib/intel/genxml/gen90.xml) --baseline $(location lib/intel/genxml/gen110.xml) --baseline $(location lib/intel/genxml/gen120.xml) --baseline $(location lib/intel/genxml/gen125.xml) --baseline $(location lib/intel/genxml/xe2.xml) --baseline $(location lib/intel/genxml/xe3.xml) $(location lib/intel/genxml/xe3p.xml) > $(out)",
+    out: ["xe3p_pack.h"],
+}
+
+genrule {
+    name: "gen90_decode_h",
+    tool_files: [
+        "lib/intel/genxml/gen_decode_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_decode_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/gen90.xml) > $(out)",
+    out: ["gen90_decode.h"],
+}
+
+genrule {
+    name: "gen110_decode_h",
+    tool_files: [
+        "lib/intel/genxml/gen_decode_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_decode_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/gen110.xml) > $(out)",
+    out: ["gen110_decode.h"],
+}
+
+genrule {
+    name: "gen120_decode_h",
+    tool_files: [
+        "lib/intel/genxml/gen_decode_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_decode_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/gen120.xml) > $(out)",
+    out: ["gen120_decode.h"],
+}
+
+genrule {
+    name: "gen125_decode_h",
+    tool_files: [
+        "lib/intel/genxml/gen_decode_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_decode_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/gen125.xml) > $(out)",
+    out: ["gen125_decode.h"],
+}
+
+genrule {
+    name: "xe2_decode_h",
+    tool_files: [
+        "lib/intel/genxml/gen_decode_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_decode_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/xe2.xml) > $(out)",
+    out: ["xe2_decode.h"],
+}
+
+genrule {
+    name: "xe3_decode_h",
+    tool_files: [
+        "lib/intel/genxml/gen_decode_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_decode_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/xe3.xml) > $(out)",
+    out: ["xe3_decode.h"],
+}
+
+genrule {
+    name: "xe3p_decode_h",
+    tool_files: [
+        "lib/intel/genxml/gen_decode_header.py",
+        "lib/intel/genxml/intel_genxml.py",
+        "lib/intel/genxml/util.py",
+    ],
+    srcs: [
+        "lib/intel/genxml/gen40.xml",
+        "lib/intel/genxml/gen45.xml",
+        "lib/intel/genxml/gen50.xml",
+        "lib/intel/genxml/gen60.xml",
+        "lib/intel/genxml/gen70.xml",
+        "lib/intel/genxml/gen75.xml",
+        "lib/intel/genxml/gen80.xml",
+        "lib/intel/genxml/gen90.xml",
+        "lib/intel/genxml/gen110.xml",
+        "lib/intel/genxml/gen120.xml",
+        "lib/intel/genxml/gen125.xml",
+        "lib/intel/genxml/xe2.xml",
+        "lib/intel/genxml/xe3.xml",
+        "lib/intel/genxml/xe3p.xml",
+    ],
+    cmd: "python3 $(location lib/intel/genxml/gen_decode_header.py) --engines=render,blitter,compute $(location lib/intel/genxml/xe3p.xml) > $(out)",
+    out: ["xe3p_decode.h"],
 }
 
 cc_defaults {
@@ -339,9 +734,9 @@ cc_test {
 }
 
 cc_test {
-    name: "drm_buddy",
+    name: "gpu_buddy",
     defaults: ["igt-gpu-tools-test-defaults"],
-    srcs: ["tests/drm_buddy.c"],
+    srcs: ["tests/gpu_buddy.c"],
 }
 
 cc_test {
