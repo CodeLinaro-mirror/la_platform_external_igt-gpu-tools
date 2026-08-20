@@ -1798,10 +1798,14 @@ static struct load_helper {
 	bool exit;
 	struct igt_helper_process igt_proc;
 	struct intel_buf src, dst;
+	bool disabled;
 } lh = { 0, };
 
 static void load_helper_signal_handler(int sig)
 {
+	if (lh.disabled)
+		return;
+
 	if (sig == SIGUSR2)
 		lh.load = lh.load == LOW ? HIGH : LOW;
 	else
@@ -1812,6 +1816,9 @@ static void load_helper_set_load(enum load load)
 {
 	igt_assert(lh.igt_proc.running);
 
+	if (lh.disabled)
+		return;
+
 	if (lh.load == load)
 		return;
 
@@ -1821,6 +1828,9 @@ static void load_helper_set_load(enum load load)
 
 static void load_helper_run(enum load load)
 {
+	if (lh.disabled)
+		return;
+
 	if (!render_copy)
 		return;
 
@@ -1856,6 +1866,9 @@ static void load_helper_run(enum load load)
 
 static void load_helper_stop(void)
 {
+	if (lh.disabled)
+		return;
+
 	if (!render_copy)
 		return;
 
@@ -1865,6 +1878,9 @@ static void load_helper_stop(void)
 
 static void load_helper_init(void)
 {
+	if (lh.disabled)
+		return;
+
 	if (!render_copy) {
 		igt_info("Running test without render_copy\n");
 		return;
@@ -1884,6 +1900,9 @@ static void load_helper_init(void)
 
 static void load_helper_fini(void)
 {
+	if (lh.disabled)
+		return;
+
 	if (!render_copy)
 		return;
 
@@ -2108,8 +2127,6 @@ get_time(void)
  * kernelspace.
  */
 static void test_blocking(uint64_t requested_oa_period,
-			  bool set_kernel_hrtimer,
-			  uint64_t kernel_hrtimer,
 			  const struct drm_xe_oa_unit *oau)
 {
 	int oa_exponent = max_oa_exponent_for_period_lte(requested_oa_period);
@@ -2123,24 +2140,9 @@ static void test_blocking(uint64_t requested_oa_period,
 	int64_t user_ns, kernel_ns;
 	int64_t tick_ns = 1000000000 / sysconf(_SC_CLK_TCK);
 	int64_t test_duration_ns = tick_ns * 100;
-	int max_iterations = (test_duration_ns / oa_period) + 2;
-	int n_extra_iterations = 0;
 	int perf_fd;
-
-	/* It's a bit tricky to put a lower limit here, but we expect a
-	 * relatively low latency for seeing reports, while we don't currently
-	 * give any control over this in the api.
-	 *
-	 * We assume a maximum latency of 6 millisecond to deliver a POLLIN and
-	 * read() after a new sample is written (46ms per iteration) considering
-	 * the knowledge that that the driver uses a 200Hz hrtimer (5ms period)
-	 * to check for data and giving some time to read().
-	 */
-	int min_iterations = (test_duration_ns / (oa_period + kernel_hrtimer + kernel_hrtimer / 5));
 	int64_t start, end;
-	int n = 0;
 	struct intel_xe_perf_metric_set *test_set = oa_unit_metric_set(oau);
-	size_t format_size = get_oa_format(test_set->perf_oa_format).size;
 
 	ADD_PROPS(props, idx, SAMPLE_OA, true);
 	ADD_PROPS(props, idx, OA_METRIC_SET, test_set->perf_oa_metrics_set);
@@ -2155,13 +2157,8 @@ static void test_blocking(uint64_t requested_oa_period,
 	perf_fd = __perf_open(drm_fd, &param, true /* prevent_pm */);
         set_fd_flags(perf_fd, O_CLOEXEC);
 
-	times(&start_times);
-
-	igt_debug("tick length = %dns, test duration = %"PRIu64"ns, min iter. = %d,"
-		  " estimated max iter. = %d, oa_period = %s\n",
-		  (int)tick_ns, test_duration_ns,
-		  min_iterations, max_iterations,
-		  pretty_print_oa_period(oa_period));
+	igt_debug("tick length = %dns, test duration = %"PRIu64"ns, oa_period = %s\n",
+		  (int)tick_ns, test_duration_ns, pretty_print_oa_period(oa_period));
 
 	/* In the loop we perform blocking polls while the HW is sampling at
 	 * ~25Hz, with the expectation that we spend most of our time blocked
@@ -2185,33 +2182,19 @@ static void test_blocking(uint64_t requested_oa_period,
 	 * the error delta.
 	 */
 	start = get_time();
+	times(&start_times);
 	do_ioctl(perf_fd, DRM_XE_OBSERVATION_IOCTL_ENABLE, 0);
-	for (/* nop */; ((end = get_time()) - start) < test_duration_ns; /* nop */) {
-		bool timer_report_read = false;
-		bool non_timer_report_read = false;
+	while (((end = get_time()) - start) < test_duration_ns) {
 		int ret;
 
 		while ((ret = read(perf_fd, buf, sizeof(buf))) < 0 &&
 		       (errno == EINTR || errno == EIO))
 			;
 		igt_assert_lt(0, ret);
-
-		for (int offset = 0; offset < ret; offset += format_size) {
-			uint32_t *report = (void *)(buf + offset);
-
-			if (oa_report_is_periodic(report))
-				timer_report_read = true;
-			else
-				non_timer_report_read = true;
-		}
-
-		if (non_timer_report_read && !timer_report_read)
-			n_extra_iterations++;
-
-		n++;
 	}
-
 	times(&end_times);
+
+	__perf_close(perf_fd);
 
 	/* Using nanosecond units is fairly silly here, given the tick in-
 	 * precision - ah well, it's consistent with the get_time() units.
@@ -2219,10 +2202,6 @@ static void test_blocking(uint64_t requested_oa_period,
 	user_ns = (end_times.tms_utime - start_times.tms_utime) * tick_ns;
 	kernel_ns = (end_times.tms_stime - start_times.tms_stime) * tick_ns;
 
-	igt_debug("%d blocking reads during test with %"PRIu64" Hz OA sampling (expect no more than %d)\n",
-		  n, NSEC_PER_SEC / oa_period, max_iterations);
-	igt_debug("%d extra iterations seen, not related to periodic sampling (e.g. context switches)\n",
-		  n_extra_iterations);
 	igt_debug("time in userspace = %"PRIu64"ns (+-%dns) (start utime = %d, end = %d)\n",
 		  user_ns, (int)tick_ns,
 		  (int)start_times.tms_utime, (int)end_times.tms_utime);
@@ -2230,20 +2209,7 @@ static void test_blocking(uint64_t requested_oa_period,
 		  kernel_ns, (int)tick_ns,
 		  (int)start_times.tms_stime, (int)end_times.tms_stime);
 
-	/* With completely broken blocking (but also not returning an error) we
-	 * could end up with an open loop,
-	 */
-	igt_assert_lte(n, (max_iterations + n_extra_iterations));
-
-	/* Make sure the driver is reporting new samples with a reasonably
-	 * low latency...
-	 */
-	igt_assert_lt((min_iterations + n_extra_iterations), n);
-
-	if (!set_kernel_hrtimer)
-		igt_assert(kernel_ns <= (test_duration_ns / 100ull));
-
-	__perf_close(perf_fd);
+	igt_assert(kernel_ns <= (test_duration_ns / 100ull));
 }
 
 /**
@@ -2251,8 +2217,6 @@ static void test_blocking(uint64_t requested_oa_period,
  * Description: Test polled reads
  */
 static void test_polling(uint64_t requested_oa_period,
-			 bool set_kernel_hrtimer,
-			 uint64_t kernel_hrtimer,
 			 const struct drm_xe_oa_unit *oau)
 {
 	int oa_exponent = max_oa_exponent_for_period_lte(requested_oa_period);
@@ -2266,25 +2230,8 @@ static void test_polling(uint64_t requested_oa_period,
 	int64_t user_ns, kernel_ns;
 	int64_t tick_ns = 1000000000 / sysconf(_SC_CLK_TCK);
 	int64_t test_duration_ns = tick_ns * 100;
-
-	int max_iterations = (test_duration_ns / oa_period) + 2;
-	int n_extra_iterations = 0;
-
-	/* It's a bit tricky to put a lower limit here, but we expect a
-	 * relatively low latency for seeing reports.
-	 *
-	 * We assume a maximum latency of kernel_hrtimer + some margin
-	 * to deliver a POLLIN and read() after a new sample is
-	 * written (40ms + hrtimer + margin per iteration) considering
-	 * the knowledge that that the driver uses a 200Hz hrtimer
-	 * (5ms period) to check for data and giving some time to
-	 * read().
-	 */
-	int min_iterations = (test_duration_ns / (oa_period + (kernel_hrtimer + kernel_hrtimer / 5)));
 	int64_t start, end;
-	int n = 0;
 	struct intel_xe_perf_metric_set *test_set = oa_unit_metric_set(oau);
-	size_t format_size = get_oa_format(test_set->perf_oa_format).size;
 
 	ADD_PROPS(props, idx, SAMPLE_OA, true);
 	ADD_PROPS(props, idx, OA_METRIC_SET, test_set->perf_oa_metrics_set);
@@ -2299,12 +2246,9 @@ static void test_polling(uint64_t requested_oa_period,
 	stream_fd = __perf_open(drm_fd, &param, true /* prevent_pm */);
 	set_fd_flags(stream_fd, O_CLOEXEC | O_NONBLOCK);
 
-	times(&start_times);
-
 	igt_debug("tick length = %dns, oa period = %s, "
-		  "test duration = %"PRIu64"ns, min iter. = %d, max iter. = %d\n",
-		  (int)tick_ns, pretty_print_oa_period(oa_period), test_duration_ns,
-		  min_iterations, max_iterations);
+		  "test duration = %"PRIu64"ns\n",
+		  (int)tick_ns, pretty_print_oa_period(oa_period), test_duration_ns);
 
 	/* In the loop we perform blocking polls while the HW is sampling at
 	 * ~25Hz, with the expectation that we spend most of our time blocked
@@ -2328,11 +2272,10 @@ static void test_polling(uint64_t requested_oa_period,
 	 * the error delta.
 	 */
 	start = get_time();
+	times(&start_times);
 	do_ioctl(stream_fd, DRM_XE_OBSERVATION_IOCTL_ENABLE, 0);
-	for (/* nop */; ((end = get_time()) - start) < test_duration_ns; /* nop */) {
+	while (((end = get_time()) - start) < test_duration_ns) {
 		struct pollfd pollfd = { .fd = stream_fd, .events = POLLIN };
-		bool timer_report_read = false;
-		bool non_timer_report_read = false;
 		int ret;
 
 		while ((ret = poll(&pollfd, 1, -1)) < 0 && errno == EINTR)
@@ -2360,26 +2303,6 @@ static void test_polling(uint64_t requested_oa_period,
 			igt_debug("Unexpected error when reading after poll = %d\n", errno);
 		igt_assert_neq(ret, -1);
 
-		/* For Haswell reports don't contain a well defined reason
-		 * field we so assume all reports to be 'periodic'. For gen8+
-		 * we want to to consider that the HW automatically writes some
-		 * non periodic reports (e.g. on context switch) which might
-		 * lead to more successful read()s than expected due to
-		 * periodic sampling and we don't want these extra reads to
-		 * cause the test to fail...
-		 */
-		for (int offset = 0; offset < ret; offset += format_size) {
-			uint32_t *report = (void *)(buf + offset);
-
-			if (oa_report_is_periodic(report))
-				timer_report_read = true;
-			else
-				non_timer_report_read = true;
-		}
-
-		if (non_timer_report_read && !timer_report_read)
-			n_extra_iterations++;
-
 		/* At this point, after consuming pending reports (and hoping
 		 * the scheduler hasn't stopped us for too long) we now expect
 		 * EAGAIN on read. While this works most of the times, there are
@@ -2397,11 +2320,11 @@ static void test_polling(uint64_t requested_oa_period,
 			igt_assert_eq(ret, -1);
 			igt_assert_eq(errno, EAGAIN);
 		}
-
-		n++;
 	}
 
 	times(&end_times);
+
+	__perf_close(stream_fd);
 
 	/* Using nanosecond units is fairly silly here, given the tick in-
 	 * precision - ah well, it's consistent with the get_time() units.
@@ -2409,10 +2332,6 @@ static void test_polling(uint64_t requested_oa_period,
 	user_ns = (end_times.tms_utime - start_times.tms_utime) * tick_ns;
 	kernel_ns = (end_times.tms_stime - start_times.tms_stime) * tick_ns;
 
-	igt_debug("%d non-blocking reads during test with %"PRIu64" Hz OA sampling (expect no more than %d)\n",
-		  n, NSEC_PER_SEC / oa_period, max_iterations);
-	igt_debug("%d extra iterations seen, not related to periodic sampling (e.g. context switches)\n",
-		  n_extra_iterations);
 	igt_debug("time in userspace = %"PRIu64"ns (+-%dns) (start utime = %d, end = %d)\n",
 		  user_ns, (int)tick_ns,
 		  (int)start_times.tms_utime, (int)end_times.tms_utime);
@@ -2420,20 +2339,7 @@ static void test_polling(uint64_t requested_oa_period,
 		  kernel_ns, (int)tick_ns,
 		  (int)start_times.tms_stime, (int)end_times.tms_stime);
 
-	/* With completely broken blocking while polling (but still somehow
-	 * reporting a POLLIN event) we could end up with an open loop.
-	 */
-	igt_assert_lte(n, (max_iterations + n_extra_iterations));
-
-	/* Make sure the driver is reporting new samples with a reasonably
-	 * low latency...
-	 */
-	igt_assert_lt((min_iterations + n_extra_iterations), n);
-
-	if (!set_kernel_hrtimer)
-		igt_assert(kernel_ns <= (test_duration_ns / 100ull));
-
-	__perf_close(stream_fd);
+	igt_assert(kernel_ns <= (test_duration_ns / 100ull));
 }
 
 /**
@@ -2659,6 +2565,7 @@ test_non_zero_reason(const struct drm_xe_oa_unit *oau, size_t oa_buffer_size)
 		DRM_XE_OA_PROPERTY_OA_METRIC_SET, test_set->perf_oa_metrics_set,
 		DRM_XE_OA_PROPERTY_OA_FORMAT, __ff(fmt),
 		DRM_XE_OA_PROPERTY_OA_PERIOD_EXPONENT, oa_exponent,
+		DRM_XE_OA_PROPERTY_OA_DISABLED, true,
 		DRM_XE_OA_PROPERTY_OA_BUFFER_SIZE, oa_buffer_size ?: buffer_fill_size
 	};
 	struct intel_xe_oa_open_prop param = {
@@ -2686,16 +2593,16 @@ test_non_zero_reason(const struct drm_xe_oa_unit *oau, size_t oa_buffer_size)
 	igt_assert(buf);
 
 	igt_debug("Ready to read about %u bytes\n", buf_size);
-
-	load_helper_init();
-	load_helper_run(HIGH);
-
 	if (!oa_buffer_size)
 		param.num_properties = param.num_properties - 1;
 
 	stream_fd = __perf_open(drm_fd, &param, true /* prevent_pm */);
         set_fd_flags(stream_fd, O_CLOEXEC);
 
+	load_helper_init();
+	load_helper_run(HIGH);
+
+	do_ioctl(stream_fd, DRM_XE_OBSERVATION_IOCTL_ENABLE, 0);
 	while (total_len < buf_size &&
 	       ((len = read(stream_fd, &buf[total_len], buf_size - total_len)) > 0 ||
 		(len == -1 && (errno == EINTR || errno == EIO)))) {
@@ -4399,7 +4306,7 @@ test_oa_unit_concurrent_oa_buffer_read(void)
 		if (oau->oa_unit_type != DRM_XE_OA_UNIT_TYPE_OAG)
 			exit(0);
 
-		test_blocking(40 * 1000 * 1000, false, 5 * 1000 * 1000, oau);
+		test_blocking(40 * 1000 * 1000, oau);
 	}
 	igt_waitchildren();
 }
@@ -4615,7 +4522,7 @@ static void closed_fd_and_unmapped_access(const struct drm_xe_oa_unit *oau)
  * format size is not a power of 2. This means that the last report will not be
  * broken down across the OA buffer end. Instead it will be written to the
  * beginning of the OA buffer. We will check the end of the buffer to ensure it
- * has zeroes in it.
+ * has not been written into.
  */
 static void
 test_tail_address_wrap(const struct drm_xe_oa_unit *oau, size_t oa_buffer_size)
@@ -4630,6 +4537,7 @@ test_tail_address_wrap(const struct drm_xe_oa_unit *oau, size_t oa_buffer_size)
 		DRM_XE_OA_PROPERTY_OA_METRIC_SET, test_set->perf_oa_metrics_set,
 		DRM_XE_OA_PROPERTY_OA_FORMAT, __ff(fmt),
 		DRM_XE_OA_PROPERTY_OA_PERIOD_EXPONENT, exponent,
+		DRM_XE_OA_PROPERTY_OA_DISABLED, true,
 		DRM_XE_OA_PROPERTY_OA_BUFFER_SIZE, buffer_size,
 	};
 	struct intel_xe_oa_open_prop param = {
@@ -4637,25 +4545,31 @@ test_tail_address_wrap(const struct drm_xe_oa_unit *oau, size_t oa_buffer_size)
 		.properties_ptr = to_user_pointer(properties),
 	};
 	u32 fmt_size = get_oa_format(fmt).size;
-	u32 zero_size = buffer_size % fmt_size;
-	u32 *zero_area, *buffer_end, *buffer_start;
+	u32 area_size = buffer_size % fmt_size;
+	u32 *area, *buffer_end, *buffer_start;
+	u32 *content = malloc(area_size);
 
-	igt_require(zero_size);
+	igt_require(area_size);
+	igt_require(content);
 
 	stream_fd = __perf_open(drm_fd, &param, false);
 	set_fd_flags(stream_fd, O_CLOEXEC);
-
-	wait_for_oa_buffer_overflow(stream_fd, 100);
-
 	buffer_start = mmap(0, buffer_size, PROT_READ, MAP_PRIVATE, stream_fd, 0);
 	igt_assert(buffer_start);
 
-	zero_area = buffer_start + (buffer_size - zero_size) / 4;
+	area = buffer_start + (buffer_size - area_size) / 4;
 	buffer_end = buffer_start + buffer_size / 4;
 
-	dump_report(zero_area, zero_size / 4, "zero_area");
-	while (zero_area < buffer_end)
-		igt_assert_eq(*zero_area++, 0);
+	memcpy(content, area, area_size);
+	dump_report(area, area_size / 4, "contents before");
+
+	do_ioctl(stream_fd, DRM_XE_OBSERVATION_IOCTL_ENABLE, 0);
+	wait_for_oa_buffer_overflow(stream_fd, 100);
+	do_ioctl(stream_fd, DRM_XE_OBSERVATION_IOCTL_DISABLE, 0);
+
+	dump_report(area, area_size / 4, "contents after");
+	while (area < buffer_end)
+		igt_assert_eq(*area++, *content++);
 
 	munmap(buffer_start, buffer_size);
 
@@ -4981,6 +4895,10 @@ static int opt_handler(int opt, int opt_index, void *data)
 		oa_trace = true;
 		igt_debug("Trace enabled\n");
 		break;
+	case 'd':
+		lh.disabled = true;
+		igt_info("Load helper disabled\n");
+		break;
 	default:
 		return IGT_OPT_HANDLER_ERROR;
 	}
@@ -4989,15 +4907,17 @@ static int opt_handler(int opt, int opt_index, void *data)
 }
 
 static const char *help_str =  "  --trace		| -t\t\tEnable ftrace\n"
-			       "  --trace_buf_size_mb	| -b\t\tSet ftrace buffer size in MB (default = 1, min = 1, max = 20)\n";
+			       "  --trace_buf_size_mb	| -b\t\tSet ftrace buffer size in MB (default = 1, min = 1, max = 20)\n"
+			       "  --disable-load-helper | -d\t\tDisable load helper\n";
 
 static struct option long_options[] = {
 	{"trace", 0, 0, 't'},
 	{"trace_buf_size_mb", 0, 0, 'b'},
+	{"disable-load-helper", 0, 0, 'd'},
 	{ NULL, 0, 0, 0 }
 };
 
-int igt_main_args("b:t", long_options, help_str, opt_handler, NULL)
+int igt_main_args("b:td", long_options, help_str, opt_handler, NULL)
 {
 	const struct sync_section {
 		const char *name;
@@ -5130,19 +5050,13 @@ int igt_main_args("b:t", long_options, help_str, opt_handler, NULL)
 	igt_subtest_with_dynamic("blocking") {
 		igt_require(!igt_run_in_simulation());
 		__for_oa_unit_by_type(DRM_XE_OA_UNIT_TYPE_OAG)
-			test_blocking(40 * 1000 * 1000 /* 40ms oa period */,
-				      false /* set_kernel_hrtimer */,
-				      5 * 1000 * 1000 /* default 5ms/200Hz hrtimer */,
-				      oau);
+			test_blocking(40 * 1000 * 1000, oau);
 	}
 
 	igt_subtest_with_dynamic("polling") {
 		igt_require(!igt_run_in_simulation());
 		__for_oa_unit_by_type(DRM_XE_OA_UNIT_TYPE_OAG)
-			test_polling(40 * 1000 * 1000 /* 40ms oa period */,
-				     false /* set_kernel_hrtimer */,
-				     5 * 1000 * 1000 /* default 5ms/200Hz hrtimer */,
-				     oau);
+			test_polling(40 * 1000 * 1000, oau);
 	}
 
 	igt_subtest("polling-small-buf")

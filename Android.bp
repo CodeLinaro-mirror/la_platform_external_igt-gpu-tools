@@ -618,6 +618,7 @@ cc_library_static {
         "lib/igt_kms.c",
         "lib/igt_fb.c",
         "lib/igt_core.c",
+        "lib/igt_rc.c",
         "lib/igt_draw.c",
         "lib/igt_list.c",
         "lib/igt_map.c",
